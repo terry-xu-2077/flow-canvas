@@ -762,3 +762,32 @@ button.has-cost .lbl { display: inline-flex; align-items: center; gap: 4px; }
 
 .mk-bar button { display: inline-flex; align-items: center; gap: 6px; }
 .mk-ico { flex: none; }
+
+.selbar-sep { width: 1px; height: 18px; background: var(--line); }
+.cmp-wrap {
+  background-color: #16191f;
+  background-image:
+    linear-gradient(45deg, #20242c 25%, transparent 25%),
+    linear-gradient(-45deg, #20242c 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #20242c 75%),
+    linear-gradient(-45deg, transparent 75%, #20242c 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+.cmp-layers { width: 256px; padding: 10px; gap: 8px; }
+.cmp-list { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 4px; }
+.cmp-layer { padding: 6px; gap: 6px; }
+.cmp-eye { width: 24px; height: 24px; padding: 0; font-size: 13px; flex: none; opacity: 0.9; }
+.cmp-eye.off { opacity: 0.35; }
+.cmp-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.cmp-meta span { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cmp-meta small { font-size: 11px; color: var(--accent); }
+.cmp-ord { display: flex; flex-direction: column; gap: 2px; flex: none; }
+.cmp-ord button { width: 20px; height: 16px; padding: 0; font-size: 10px; line-height: 1; }
+.cmp-props { border-top: 1px solid var(--line); padding-top: 10px; display: flex; flex-direction: column; gap: 10px; }
+.cmp-prop { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.cmp-prop span { display: flex; justify-content: space-between; }
+.cmp-prop b { color: var(--text); font-weight: 500; font-variant-numeric: tabular-nums; }
+.cmp-prop input[type=range] { width: 100%; padding: 0; }
+.cmp-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.cmp-actions button { flex: 1; font-size: 12px; padding: 5px 8px; white-space: nowrap; }

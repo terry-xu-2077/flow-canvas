@@ -112,24 +112,63 @@ function textOrigin(s: Shape, k: number): Point {
   return [cx + dx, cy + dy]
 }
 
-/** Paint the layers (bottom first) onto a context whose pixels are the base image's pixels. */
-export function drawShapes(ctx: CanvasRenderingContext2D, shapes: Shape[], k: number) {
-  for (const s of shapes) {
-    ctx.save()
-    const rotation = s.rotation ?? 0, scale = s.scale ?? 1
-    if (rotation !== 0 || scale !== 1) {
-      const [cx, cy] = boxCenter(shapeBox(s, k))
-      ctx.translate(cx, cy)
-      ctx.rotate(rotation)
-      ctx.scale(scale, scale)
-      ctx.translate(-cx, -cy)
-    }
-    ctx.strokeStyle = s.color; ctx.fillStyle = s.color
-    ctx.lineWidth = s.size * k; ctx.lineCap = 'round'; ctx.lineJoin = 'round'
-    const p = s.pts
+function applyShapeTransform(ctx: CanvasRenderingContext2D, s: Shape, k: number) {
+  const rotation = s.rotation ?? 0, scale = s.scale ?? 1
+  if (rotation !== 0 || scale !== 1) {
+    const [cx, cy] = boxCenter(shapeBox(s, k))
+    ctx.translate(cx, cy)
+    ctx.rotate(rotation)
+    ctx.scale(scale, scale)
+    ctx.translate(-cx, -cy)
+  }
+}
+
+function paintShape(ctx: CanvasRenderingContext2D, s: Shape, k: number) {
+  ctx.filter = 'none'
+  ctx.strokeStyle = s.color; ctx.fillStyle = s.color
+  ctx.lineWidth = s.size * k; ctx.lineCap = 'round'; ctx.lineJoin = 'round'
+  const p = s.pts
+  if (s.t === 'pen') {
+    if (s.blur && s.blur > 0) ctx.filter = `blur(${s.blur * k}px)`
+    if (p.length === 1) { ctx.beginPath(); ctx.arc(p[0][0], p[0][1], ctx.lineWidth / 2, 0, Math.PI * 2); ctx.fill() }
+    else { ctx.beginPath(); p.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.stroke() }
+  } else if (s.t === 'arrow' && p.length === 2) {
+    const [[x1, y1], [x2, y2]] = p
+    const a = Math.atan2(y2 - y1, x2 - x1)
+    const hl = Math.max(s.size * k * 4, 16 * k)
+    const len = Math.hypot(x2 - x1, y2 - y1)
+    const back = Math.min(hl * 0.8, len)
+    const [left, right] = arrowhead(s, k)
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2 - Math.cos(a) * back, y2 - Math.sin(a) * back); ctx.stroke()
+    ctx.beginPath()
+    ctx.moveTo(x2, y2)
+    ctx.lineTo(...left)
+    ctx.lineTo(...right)
+    ctx.closePath(); ctx.fill()
+  } else if (s.t === 'rect' && p.length === 2) {
+    ctx.strokeRect(Math.min(p[0][0], p[1][0]), Math.min(p[0][1], p[1][1]), Math.abs(p[1][0] - p[0][0]), Math.abs(p[1][1] - p[0][1]))
+  } else if (s.t === 'ellipse' && p.length === 2) {
+    ctx.beginPath()
+    ctx.ellipse((p[0][0] + p[1][0]) / 2, (p[0][1] + p[1][1]) / 2, Math.abs(p[1][0] - p[0][0]) / 2, Math.abs(p[1][1] - p[0][1]) / 2, 0, 0, Math.PI * 2)
+    ctx.stroke()
+  } else if (s.t === 'text' && s.text) {
+    const [x, y] = p[0], font = fontPx(s.size, k)
+    ctx.font = `bold ${font}px sans-serif`; ctx.textBaseline = 'top'
+    s.text.split('\n').forEach((line, i) => ctx.fillText(line, x, y + i * font * 1.25))
+  }
+}
+
+/** Draw a crisp outer contour around the selected shape (preview only) so overlapping same-color strokes stay distinguishable. */
+function drawSelectionOutline(ctx: CanvasRenderingContext2D, s: Shape, k: number, viewScale: number) {
+  const px = 1 / Math.max(0.05, viewScale * (s.scale ?? 1))
+  const p = s.pts
+  const lw = s.size * k
+  const paintHalo = (color: string, pad: number) => {
+    ctx.strokeStyle = color; ctx.fillStyle = color
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round'
     if (s.t === 'pen') {
-      if (p.length === 1) { ctx.beginPath(); ctx.arc(p[0][0], p[0][1], ctx.lineWidth / 2, 0, Math.PI * 2); ctx.fill() }
-      else { ctx.beginPath(); p.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.stroke() }
+      if (p.length === 1) { ctx.beginPath(); ctx.arc(p[0][0], p[0][1], lw / 2 + pad, 0, Math.PI * 2); ctx.fill() }
+      else { ctx.lineWidth = lw + pad * 2; ctx.beginPath(); p.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.stroke() }
     } else if (s.t === 'arrow' && p.length === 2) {
       const [[x1, y1], [x2, y2]] = p
       const a = Math.atan2(y2 - y1, x2 - x1)
@@ -137,33 +176,53 @@ export function drawShapes(ctx: CanvasRenderingContext2D, shapes: Shape[], k: nu
       const len = Math.hypot(x2 - x1, y2 - y1)
       const back = Math.min(hl * 0.8, len)
       const [left, right] = arrowhead(s, k)
+      ctx.lineWidth = lw + pad * 2
       ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2 - Math.cos(a) * back, y2 - Math.sin(a) * back); ctx.stroke()
-      ctx.beginPath()
-      ctx.moveTo(x2, y2)
-      ctx.lineTo(...left)
-      ctx.lineTo(...right)
-      ctx.closePath(); ctx.fill()
+      ctx.lineWidth = pad * 2
+      ctx.beginPath(); ctx.moveTo(x2, y2); ctx.lineTo(...left); ctx.lineTo(...right); ctx.closePath(); ctx.stroke(); ctx.fill()
     } else if (s.t === 'rect' && p.length === 2) {
+      ctx.lineWidth = lw + pad * 2
       ctx.strokeRect(Math.min(p[0][0], p[1][0]), Math.min(p[0][1], p[1][1]), Math.abs(p[1][0] - p[0][0]), Math.abs(p[1][1] - p[0][1]))
     } else if (s.t === 'ellipse' && p.length === 2) {
+      ctx.lineWidth = lw + pad * 2
       ctx.beginPath()
       ctx.ellipse((p[0][0] + p[1][0]) / 2, (p[0][1] + p[1][1]) / 2, Math.abs(p[1][0] - p[0][0]) / 2, Math.abs(p[1][1] - p[0][1]) / 2, 0, 0, Math.PI * 2)
       ctx.stroke()
     } else if (s.t === 'text' && s.text) {
       const [x, y] = p[0], font = fontPx(s.size, k)
-      ctx.font = `bold ${font}px sans-serif`; ctx.textBaseline = 'top'
-      s.text.split('\n').forEach((line, i) => ctx.fillText(line, x, y + i * font * 1.25))
+      ctx.font = `bold ${font}px sans-serif`; ctx.textBaseline = 'top'; ctx.lineWidth = pad * 2
+      s.text.split('\n').forEach((line, i) => ctx.strokeText(line, x, y + i * font * 1.25))
     }
+  }
+  ctx.save()
+  applyShapeTransform(ctx, s, k)
+  paintHalo('#4da3ff', 3.5 * px)
+  paintHalo('#ffffff', 1.6 * px)
+  paintShape(ctx, s, k)
+  ctx.restore()
+}
+
+/** Paint the layers (bottom first) onto a context whose pixels are the base image's pixels. */
+export function drawShapes(ctx: CanvasRenderingContext2D, shapes: Shape[], k: number) {
+  for (const s of shapes) {
+    ctx.save()
+    applyShapeTransform(ctx, s, k)
+    paintShape(ctx, s, k)
     ctx.restore()
   }
 }
 
-function drawFrame(ctx: CanvasRenderingContext2D, image: HTMLImageElement, full: CropRect, frame: CropRect, shapes: Shape[]) {
+function drawFrame(ctx: CanvasRenderingContext2D, image: HTMLImageElement, full: CropRect, frame: CropRect, shapes: Shape[], highlightId?: string | null, viewScale = 1) {
   ctx.clearRect(0, 0, frame.w, frame.h)
   ctx.save()
   ctx.translate(-frame.x, -frame.y)
   ctx.drawImage(image, 0, 0, full.w, full.h)
-  drawShapes(ctx, shapes, unit(full.w, full.h))
+  const k = unit(full.w, full.h)
+  drawShapes(ctx, shapes, k)
+  if (highlightId) {
+    const selected = shapes.find(s => s.id === highlightId)
+    if (selected) drawSelectionOutline(ctx, selected, k, viewScale)
+  }
   ctx.restore()
 }
 
@@ -238,6 +297,10 @@ export default function MarkupEditor({ markup, inPlace, onClose, onSave }: Props
   const frame = cropping ? full : crop ?? full
   const [color, setColor] = useState(() => localStorage.getItem('fc_mk_color') || '#ff3b30')
   const [size, setSize] = useState(() => Number(localStorage.getItem('fc_mk_size')) || 6)
+  const [blur, setBlur] = useState(() => {
+    const stored = Number(localStorage.getItem('fc_mk_blur'))
+    return Number.isFinite(stored) && stored >= 0 && stored <= 50 ? stored : 0
+  })
   const [textSize, setTextSize] = useState<number | null>(() => {
     const stored = Number(localStorage.getItem('fc_mk_text_size'))
     return Number.isInteger(stored) && stored >= 1 && stored <= 100 ? stored : null
@@ -267,6 +330,7 @@ export default function MarkupEditor({ markup, inPlace, onClose, onSave }: Props
   useEffect(() => { localStorage.setItem('fc_mk_tool', tool) }, [tool])
   useEffect(() => { localStorage.setItem('fc_mk_color', color) }, [color])
   useEffect(() => { localStorage.setItem('fc_mk_size', String(size)) }, [size])
+  useEffect(() => { localStorage.setItem('fc_mk_blur', String(blur)) }, [blur])
   useEffect(() => {
     if (textSize !== null) localStorage.setItem('fc_mk_text_size', String(textSize))
   }, [textSize])
@@ -291,8 +355,9 @@ export default function MarkupEditor({ markup, inPlace, onClose, onSave }: Props
   useEffect(() => {
     const c = cv.current
     if (!c || !ready || !img.current) return
-    drawFrame(c.getContext('2d')!, img.current, full, frame, editingId ? shapes.filter(s => s.id !== editingId) : shapes)
-  }, [shapes, ready, full, frame, editingId])
+    const visible = editingId ? shapes.filter(s => s.id !== editingId) : shapes
+    drawFrame(c.getContext('2d')!, img.current, full, frame, visible, !cropping ? sel : null, scale)
+  }, [shapes, ready, full, frame, editingId, cropping, sel, scale])
 
   // wheel = zoom around the pointer
   useEffect(() => {
@@ -394,6 +459,8 @@ export default function MarkupEditor({ markup, inPlace, onClose, onSave }: Props
     if (next === 'crop' || cropping) {
       setSel(null)
       resetView()
+    } else if (next === 'pen') {
+      setSel(null)
     }
     setTool(next === 'crop' && cropping ? 'select' : next)
   }, [commitText, cropping, resetView])
@@ -478,7 +545,7 @@ export default function MarkupEditor({ markup, inPlace, onClose, onSave }: Props
     if (tool === 'text') { setSel(null); setTyping({ at: pt, value: '', size: textSize ?? size }); e.preventDefault(); return }
     push()
     const id = uid()
-    const s: Shape = { id, t: tool, color, size, pts: tool === 'pen' ? [pt] : [pt, pt] }
+    const s: Shape = { id, t: tool, color, size, ...(tool === 'pen' && blur > 0 ? { blur } : {}), pts: tool === 'pen' ? [pt] : [pt, pt] }
     setShapes(ss => [...ss, s]); setSel(null)
     drag.current = { kind: 'draw', id, pointerId: e.pointerId }
     e.currentTarget.setPointerCapture(e.pointerId)
@@ -542,19 +609,26 @@ export default function MarkupEditor({ markup, inPlace, onClose, onSave }: Props
     // a plain click with a shape tool leaves nothing behind (a pen click leaves a dot)
     const tiny = (s: Shape) => s.t !== 'pen' && s.pts.length === 2 && Math.hypot(s.pts[1][0] - s.pts[0][0], s.pts[1][1] - s.pts[0][1]) <= 4 / scale
     const made = shapesRef.current.find(s => s.id === d.id)
-    if (made && tiny(made)) { setShapes(ss => ss.filter(s => s.id !== d.id)); past.current.pop() } else setSel(d.id)
+    if (made && tiny(made)) { setShapes(ss => ss.filter(s => s.id !== d.id)); past.current.pop() }
+    else if (made?.t !== 'pen') setSel(d.id)
   }
 
+  const selected = shapes.find(s => s.id === sel)
+  // In pen mode, parameter controls always configure the next stroke instead of mutating an existing one.
+  const editTarget = tool === 'pen' ? undefined : selected
   const recolor = (c: string) => {
     setColor(c)
-    if (sel) { push(); setShapes(ss => ss.map(s => (s.id === sel ? { ...s, color: c } : s))) }
+    if (editTarget) { push(); setShapes(ss => ss.map(s => (s.id === editTarget.id ? { ...s, color: c } : s))) }
   }
-  const selected = shapes.find(s => s.id === sel)
-  const sizingText = selected ? selected.t === 'text' : tool === 'text'
+  const sizingText = editTarget ? editTarget.t === 'text' : tool === 'text'
   const resize = (v: number) => {
     if (sizingText) setTextSize(v)
     else setSize(v)
-    if (sel) setShapes(ss => ss.map(s => (s.id === sel ? { ...s, size: v } : s)))
+    if (editTarget) setShapes(ss => ss.map(s => (s.id === editTarget.id ? { ...s, size: v } : s)))
+  }
+  const reblur = (v: number) => {
+    setBlur(v)
+    if (editTarget && editTarget.t === 'pen') setShapes(ss => ss.map(s => (s.id === editTarget.id ? { ...s, blur: v } : s)))
   }
 
   const resizeDraftText = (delta: number) => {
@@ -592,7 +666,10 @@ export default function MarkupEditor({ markup, inPlace, onClose, onSave }: Props
 
   const layers = useMemo(() => [...shapes].reverse(), [shapes])
   const selectionBox = selected && !typing && !cropping ? shapeBox(selected, k) : null
-  const sizeControlValue = sizingText ? textSize ?? size : size
+  const colorControlValue = editTarget ? editTarget.color : color
+  const sizeControlValue = editTarget ? editTarget.size : (sizingText ? textSize ?? size : size)
+  const showBlur = tool === 'pen' || editTarget?.t === 'pen'
+  const blurControlValue = editTarget?.t === 'pen' ? (editTarget.blur ?? 0) : blur
   const offsetX = pan.x - frame.w * scale / 2
   const offsetY = pan.y - frame.h * scale / 2
   const wrapX = stageSize.width / 2 + offsetX
@@ -627,16 +704,26 @@ export default function MarkupEditor({ markup, inPlace, onClose, onSave }: Props
           ))}
         </div>
         {!cropping && <>
-          <label className="mk-field" title="新标记的颜色；选中一个图层时也会改它的颜色">颜色
-            <input type="color" value={color} onChange={e => recolor(e.target.value)} />
+          <label className="mk-field" title={tool === 'pen' ? '下一笔的颜色' : '新标记的颜色；选中图层时同步修改'}>颜色
+            <input type="color" value={colorControlValue} onChange={e => recolor(e.target.value)} />
           </label>
           <span className="mk-sw">
-            {SWATCHES.map(c => <i key={c} className={c === color ? 'on' : ''} style={{ background: c }} onClick={() => recolor(c)} />)}
+            {SWATCHES.map(c => <i key={c} className={c === colorControlValue ? 'on' : ''} style={{ background: c }} onClick={() => recolor(c)} />)}
           </span>
-          <label className="mk-field" title={sizingText ? '调整字号（选中图层时同步修改）' : '调整画笔和线条的粗细（选中图层时同步修改）'}>{sizingText ? '字号' : '粗细'}
-            <input type="range" min={sizingText ? 1 : 2} max={100} value={sizeControlValue} onChange={e => resize(Number(e.target.value))} />
+          <label className="mk-field" title={tool === 'pen' ? '调整下一笔的粗细' : sizingText ? '调整字号（选中图层时同步修改）' : '调整画笔和线条的粗细（选中图层时同步修改）'}>{sizingText ? '字号' : '粗细'}
+            <input type="range" min={sizingText ? 1 : 2} max={100} value={sizeControlValue}
+                   onPointerDown={() => { if (editTarget) push() }}
+                   onChange={e => resize(Number(e.target.value))} />
             <span className="mk-num">{sizeControlValue}</span>
           </label>
+          {showBlur && (
+            <label className="mk-field" title={tool === 'pen' ? '调整下一笔的边缘模糊程度' : '调整当前选中画笔的模糊程度'}>模糊
+              <input type="range" min={0} max={50} value={blurControlValue}
+                     onPointerDown={() => { if (editTarget) push() }}
+                     onChange={e => reblur(Number(e.target.value))} />
+              <span className="mk-num">{blurControlValue}</span>
+            </label>
+          )}
         </>}
         <button onClick={undo} disabled={saving} title="撤销 Ctrl+Z"><Ico>{ICONS.undo}</Ico>撤销</button>
         <button onClick={redo} disabled={saving} title="重做 Ctrl+Shift+Z"><Ico>{ICONS.redo}</Ico>重做</button>

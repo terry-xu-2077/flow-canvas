@@ -15,7 +15,7 @@ function layerInfo(n: CanvasNode) {
     return { ...base, kind: 'refset', text: `参考集合 · ${slots.filter(s => s.assetId).length} 张`, thumb: slots.find(s => s.assetId)?.assetId ?? '' }
   }
   const d = (n as ImageNodeType).data
-  return { ...base, kind: 'image', text: d.pending ? '图片 · 生成中' : `图片 · ${d.w}×${d.h}`, thumb: d.assetId || '' }
+  return { ...base, kind: 'image', text: d.pending ? '图片 · 生成中' : `${d.compose ? '图片合成' : '图片'} · ${d.w}×${d.h}`, thumb: d.assetId || '' }
 }
 
 const LayerRow = memo(function LayerRow({ id, selected, kind, text, thumb, onFocus }:

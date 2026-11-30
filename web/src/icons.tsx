@@ -40,6 +40,12 @@ export const MarkIcon = (p: IconProps) => wrap('0 0 24 24', (
   <path d="M16.9 3.3a2.1 2.1 0 0 1 3 0l.8.8a2.1 2.1 0 0 1 0 3L8.6 19.2 3.5 20.5l1.3-5.1L16.9 3.3Zm1.5 1.5L6.5 16.7l-.5 2.3 2.3-.6L20.2 6.5l-1.8-1.7ZM13 20.2h8v1.6h-8v-1.6Z" />
 ), p)
 
+/** Composite layers: stacked diamonds. */
+export const LayersIcon = (p: IconProps) => wrap('0 0 24 24', (
+  <path fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"
+        d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83ZM2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" />
+), p)
+
 /** Lightning bolt: credits a generation will cost. */
 export const BoltIcon = (p: IconProps) => wrap('0 0 16 16', (
   <path d="M9.2 1 3.5 9h3.7l-.9 6 6.2-8.3H8.4L9.2 1Z" />

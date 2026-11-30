@@ -66,14 +66,49 @@ export interface Shape {
   text?: string
   rotation?: number // radians around the layer's center
   scale?: number // uniform multiplier for geometry, stroke and text
+  blur?: number // gaussian blur radius for pen strokes (relative: 1 = 1/1000 of the long side)
 }
 export interface CropRect { x: number; y: number; w: number; h: number }
 /** The editable source of an edited picture. Crop and layer coordinates refer to the untouched base image. */
 export interface Markup { base: string; w: number; h: number; shapes: Shape[]; crop?: CropRect; cropRatio?: CropRatio }
 
+/** One stroke on a layer's visibility mask (coordinates are in the layer image's own pixels). */
+export interface MaskStroke {
+  id: string
+  erase: boolean // true = hide (transparent on mask), false = reveal (opaque on mask)
+  size: number   // brush diameter in canvas long-side units (1 = 1/1000 of canvas long side)
+  pts: [number, number][]
+}
+
+/** One image layer in a non-destructive multi-layer composite. */
+export interface ComposeLayer {
+  id: string
+  assetId: string
+  w: number
+  h: number
+  name?: string
+  x: number
+  y: number
+  scale: number
+  rotation: number
+  opacity: number
+  visible: boolean
+  maskBlur: number
+  maskInverted?: boolean
+  maskStrokes: MaskStroke[]
+}
+
+/** The editable source of a composited image node (PS-style layers + blurred masks). */
+export interface ComposeData {
+  w: number
+  h: number
+  layers: ComposeLayer[] // bottom-to-top
+}
+
 export interface ImageData extends Record<string, unknown> {
   assetId: string
   markup?: Markup // assetId is the exported edit, markup is its editable source
+  compose?: ComposeData // assetId is the exported composite, compose is its editable layers & masks
   w: number
   h: number
   prompt?: string

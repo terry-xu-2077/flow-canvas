@@ -128,6 +128,8 @@ def export_zip(settings: Settings, store: Store, board: dict) -> bytes:
             [s.get("assetId") for s in d.get("slots", [])] if n.get("type") == "refset" else [])
         if isinstance(d.get("markup"), dict):  # the untouched picture under an annotated card travels with it
             found.append(d["markup"].get("base"))
+        if isinstance(d.get("compose"), dict):
+            found.extend(l.get("assetId") for l in (d["compose"].get("layers") or []) if isinstance(l, dict))
         for a in found:
             if a and a not in ids:
                 ids.append(a)

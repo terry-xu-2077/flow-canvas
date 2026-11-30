@@ -8,8 +8,9 @@ import '@xyflow/react/dist/style.css'
 import { api, assetUrl, downloadUrl, type JobInfo, type ModelInfo, type UpscaleInfo, type UpscaleOption } from './api'
 import { CanvasContext } from './CanvasContext'
 import { copyAssetImage, imageFromHtml, recallCopied, rememberCopied } from './clipboard'
-import { BananaIcon, BrandMark, CollectionIcon, ImageIcon, MarkIcon, VideoIcon } from './icons'
+import { BananaIcon, BrandMark, CollectionIcon, ImageIcon, LayersIcon, MarkIcon, VideoIcon } from './icons'
 import MarkupEditor from './MarkupEditor'
+import ComposeEditor from './ComposeEditor'
 import { nodeTypes } from './nodes'
 import { pickQuality } from './quality'
 import { edgeTypes } from './DeletableEdge'
@@ -24,7 +25,7 @@ import {
 } from './board/geometry'
 import { collectRefs, numberedRefs, prepareRefs, serialize } from './board/refs'
 import {
-  GEN_HEIGHT, GEN_WIDTH, IMAGE_WIDTH, REFSET_WIDTH, VIDEO_WIDTH, type VGenNodeType, type VideoNodeType, type CanvasActions, type RefsetNodeType, type Slot, type CanvasNode, type GenNodeType, type ImageNodeType, type JobState, type Markup,
+  GEN_HEIGHT, GEN_WIDTH, IMAGE_WIDTH, REFSET_WIDTH, VIDEO_WIDTH, type VGenNodeType, type VideoNodeType, type CanvasActions, type RefsetNodeType, type Slot, type CanvasNode, type GenNodeType, type ImageNodeType, type JobState, type Markup, type ComposeData, type ComposeLayer,
 } from './types'
 
 function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }) {
@@ -639,6 +640,62 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     setMarkupFor(null)
   }, [setNodes])
 
+  // ---- image composition: multi-layer PS-style blend with blurred masks (non-destructive, re-editable)
+  const [composeDraft, setComposeDraft] = useState<{ nodeId?: string; anchor?: { x: number; y: number }; data: ComposeData } | null>(null)
+  const openCompose = useCallback((imageIds: string[]) => {
+    const images = nodesRef.current
+      .filter((n): n is ImageNodeType => n.type === 'image' && imageIds.includes(n.id) && !n.data.pending && !!n.data.assetId)
+      .sort((a, b) => a.position.x - b.position.x || a.position.y - b.position.y)
+    if (images.length < 2) return
+    const W = images[0].data.w || 1024
+    const H = images[0].data.h || 1024
+    const layers: ComposeLayer[] = images.map((n, i) => ({
+      id: uid('l'),
+      assetId: n.data.assetId,
+      w: n.data.w || W,
+      h: n.data.h || H,
+      name: `图层 ${i + 1}`,
+      x: W / 2,
+      y: H / 2,
+      scale: Math.min(W / (n.data.w || W), H / (n.data.h || H)),
+      rotation: 0,
+      opacity: 1,
+      visible: true,
+      maskBlur: 0,
+      maskStrokes: [],
+    }))
+    const anchor = {
+      x: Math.max(...images.map(i => i.position.x + nodeBox(i).w)) + 60,
+      y: Math.min(...images.map(i => i.position.y)),
+    }
+    setComposeDraft({ anchor, data: { w: W, h: H, layers } })
+  }, [])
+  const openComposeEdit = useCallback((node: ImageNodeType) => {
+    if (node.data.compose) setComposeDraft({ nodeId: node.id, data: node.data.compose })
+  }, [])
+  const saveCompose = useCallback((info: { id: string; w: number; h: number }, compose: ComposeData) => {
+    const draft = composeDraft
+    if (!draft) return
+    if (draft.nodeId) {
+      setNodes(ns => ns.map(n => {
+        if (n.id !== draft.nodeId || n.type !== 'image') return n
+        const width = nodeBox(n).w
+        const ratioChanged = info.w * n.data.h !== n.data.w * info.h
+        const scale = Math.min(width / info.w, MAX_CARD_WIDTH / info.h)
+        const resized = ratioChanged ? { width: Math.max(1, Math.round(info.w * scale)), height: Math.max(1, Math.round(info.h * scale)) } : undefined
+        return { ...n, ...resized, data: { ...n.data, assetId: info.id, w: info.w, h: info.h, compose, label: '图片合成' } } as CanvasNode
+      }))
+      setComposeDraft(null)
+      return
+    }
+    const ax = draft.anchor?.x ?? 200, ay = draft.anchor?.y ?? 200
+    const spot = findFree(nodesRef.current, ax, ay, IMAGE_WIDTH, imgHeight(info.w, info.h) + 40)
+    const node = newImageNode(info.id, info.w, info.h, spot.x, spot.y)
+    node.data = { ...node.data, compose, label: '图片合成' }
+    setNodes(ns => [...ns.map(n => (n.selected ? { ...n, selected: false } : n)), { ...node, selected: true } as CanvasNode])
+    setComposeDraft(null)
+  }, [composeDraft, setNodes])
+
   // ---- continue from images: new generation card(s) wired to the chosen images
   const continueFrom = useCallback((imageIds: string[]) => {
     const images = nodesRef.current.filter((n): n is ImageNodeType => n.type === 'image' && imageIds.includes(n.id))
@@ -1188,7 +1245,12 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
                     title="在右侧新建一张图片生成卡片，并把选中的图作为它的参考图（已连好线）">
               <BananaIcon />作为参考
             </button>
-            {selectedImages.length === 1 && (
+            {selectedImages.length === 1 && (selectedImages[0] as ImageNodeType).data.compose ? (
+              <button onClick={() => openComposeEdit(selectedImages[0] as ImageNodeType)}
+                      title="继续编辑合成图层和遮罩，保存后更新这张卡片">
+                <LayersIcon />再次编辑
+              </button>
+            ) : selectedImages.length === 1 && (
               <button onClick={() => setMarkupFor(selectedImages[0].id)}
                       title={selectedImageIsEdited ? '继续编辑裁剪和标记，保存后更新这张卡片' : '裁剪图片或添加标记，保存为新卡片'}>
                 <MarkIcon />{selectedImageIsEdited ? '再次编辑' : '添加编辑'}
@@ -1207,9 +1269,15 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
             {selectedImages.length === 1 ? (
               <a className="btn" href={downloadUrl((selectedImages[0] as ImageNodeType).data.assetId)} title="下载原图">下载</a>
             ) : (
-              <button onClick={() => mergeIntoRefset(selectedImages.map(n => n.id))} title="把选中的图放进一个参考集合，之后可一次连给多个图片生成卡片">
-                <CollectionIcon />合并为集合
-              </button>
+              <>
+                <button onClick={() => mergeIntoRefset(selectedImages.map(n => n.id))} title="把选中的图放进一个参考集合，之后可一次连给多个图片生成卡片">
+                  <CollectionIcon />合并为集合
+                </button>
+                <span className="selbar-sep" aria-hidden />
+                <button onClick={() => openCompose(selectedImages.map(n => n.id))} title="将选中的多张图片叠加合成，并用遮罩控制各层可见区域">
+                  <LayersIcon />图片合成
+                </button>
+              </>
             )}
           </div>
         )}
@@ -1219,6 +1287,13 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
             inPlace={!!markupNode.data.markup}
             onClose={() => setMarkupFor(null)}
             onSave={(info, mk) => saveMarkup(markupNode, info, mk)} />
+        )}
+        {composeDraft && (
+          <ComposeEditor
+            compose={composeDraft.data}
+            inPlace={!!composeDraft.nodeId}
+            onClose={() => setComposeDraft(null)}
+            onSave={saveCompose} />
         )}
         {toast && <div key={toast.n} className={`toast${toast.err ? ' err' : ''}`}>{toast.text}</div>}
         {dropMenu && (
