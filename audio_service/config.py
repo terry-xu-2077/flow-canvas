@@ -11,10 +11,9 @@ from typing import Any, Optional
 SERVICE_ROOT = Path(__file__).resolve().parent
 PROJECT_ROOT = SERVICE_ROOT.parent
 
-DEFAULT_MODELS_DIR = Path(r"C:\Users\ORICO\.yovoice\models")
+DEFAULT_MODELS_DIR = SERVICE_ROOT / "models"
 DEFAULT_ENGINE_CANDIDATES = (
     SERVICE_ROOT / "engine" / "audiocpp_server.exe",
-    Path(r"C:\AIGC\yovoice\engine\audiocpp_server.exe"),
 )
 
 MODEL_SPECS: list[dict[str, Any]] = [
@@ -29,7 +28,7 @@ MODEL_SPECS: list[dict[str, Any]] = [
         "defaults": {
             "text_chunk_size": 160,
             "text_chunk_mode": "default",
-            "max_tokens": 900,
+            "max_tokens": 1500,
             "guidance_scale": 1.0,
             "temperature": 0.9,
             "depth_temperature": 0.9,
@@ -46,7 +45,7 @@ MODEL_SPECS: list[dict[str, Any]] = [
                 "values": ["default", "tag_aware", "japanese", "endline"],
                 "valueLabels": {"default": "按句分段", "tag_aware": "保留标签", "japanese": "日语分段", "endline": "按行分段"},
             },
-            {"key": "max_tokens", "label": "最大生成长度", "type": "number", "default": 900, "min": 50, "max": 1500, "step": 1},
+            {"key": "max_tokens", "label": "最大生成长度", "type": "number", "default": 1500, "min": 50, "max": 1500, "step": 1},
             {"key": "guidance_scale", "label": "引导强度", "type": "number", "default": 1.0, "min": 1.0, "max": 5.0, "step": 0.1},
             {"key": "temperature", "label": "温度", "type": "number", "default": 0.9, "min": 0.05, "max": 2.0, "step": 0.05},
             {"key": "depth_temperature", "label": "细节解码温度", "type": "number", "default": 0.9, "min": 0.05, "max": 2.0, "step": 0.05},
@@ -64,7 +63,7 @@ MODEL_SPECS: list[dict[str, Any]] = [
         "session_options": {},
         "defaults": {
             "text_chunk_size": 8192,
-            "text_chunk_mode": "endline",
+            "text_chunk_mode": "default",
             "max_tokens": 8192,
             "do_sample": True,
             "temperature": 0.9,
@@ -82,7 +81,7 @@ MODEL_SPECS: list[dict[str, Any]] = [
                 "key": "text_chunk_mode",
                 "label": "分段方式",
                 "type": "select",
-                "default": "endline",
+                "default": "default",
                 "values": ["default", "tag_aware", "japanese", "endline"],
                 "valueLabels": {"default": "按句分段", "tag_aware": "保留标签", "japanese": "日语分段", "endline": "按行分段"},
             },
@@ -178,7 +177,7 @@ def load_audio_settings(config_path: Optional[Path] = None) -> AudioSettings:
     elif raw.get("idle_unload_minutes") is not None:
         s.idle_unload_ms = max(10_000, int(float(raw["idle_unload_minutes"]) * 60_000))
 
-    models_env = os.environ.get("YOVOICE_MODELS_DIR", "").strip()
+    models_env = os.environ.get("AUDIO_MODELS_DIR", "").strip()
     models_raw = models_env or str(raw.get("models_dir") or "").strip()
     if models_raw:
         s.models_dir = Path(models_raw)

@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from audio_service.app import create_audio_app
 from audio_service.config import AudioSettings, discover_models, load_audio_settings
 from audio_service.editor_dsp import normalize_clips, project_track_to_clips
-from audio_service.engine import EngineManager
+from audio_service.engine import EngineManager, split_text_for_voice_lock
 from server.app import create_app
 from server.audio_client import AudioServiceClient
 from server.config import Settings
@@ -127,6 +127,100 @@ class AudioServiceTests(unittest.TestCase):
             self.assertTrue(split_endline)
             self.assertEqual(pq["options"]["seed"], 20)
             self.assertEqual(pq["options"]["instruct"], "温柔女声")
+
+    def test_anchor_chunk_voice_locking(self):
+        import asyncio
+        import base64
+        import httpx
+
+        short_chunks = split_text_for_voice_lock("短句不拆分。", anchor_max=85, chunk_max=160)
+        self.assertEqual(short_chunks, ["短句不拆分。"])
+
+        long_text = (
+            "总有一些瞬间，值得你全速奔赴，去追逐那些转瞬即逝的风景。"
+            "翻山越岭，天马行空，赋予灵感无限可能，让人迫不及待想要开启另一场精彩的冒险。"
+            "轻装上阵，穿过清晨微凉的雾气与午后柔和的阳光，用脚步丈量远方，倾听风穿过山谷的声音。"
+            "当夜幕降临时，回望走过的每一步，所有的坚持和热爱都会闪闪发光，成为心中最珍贵的记忆。"
+            "无论前路有多少未知与挑战，只要保持好奇与热情，下一秒就会遇见全新的惊喜与美好。"
+            "让我们带着这份热爱继续前行，在每一次出发中发现更加广阔的世界，书写出属于自己的精彩篇章。"
+        )
+        chunks = split_text_for_voice_lock(long_text, anchor_max=85, chunk_max=160)
+        self.assertGreaterEqual(len(chunks), 3)
+        self.assertLessEqual(len(chunks[0]), 85)
+        self.assertTrue(all(len(c) <= 160 for c in chunks[1:]))
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            root = Path(td)
+            (root / "breeze-tts-2-q8_0.gguf").write_bytes(b"GGUF")
+            (root / "qwen3-tts-12hz-1.7b-voicedesign-q8_0.gguf").write_bytes(b"GGUF")
+            s = AudioSettings(models_dir=root, runtime_dir=root / "rt", workspace_dir=root / "ws")
+            em = EngineManager(s)
+
+            recorded_offline: list[dict] = []
+            recorded_stream: list[dict] = []
+            fake_wav = make_sine_wav(0.3, 24000, 330.0)
+            # Extract 16-bit PCM frames from fake_wav for SSE mock
+            with wave.open(io.BytesIO(fake_wav), "rb") as wf:
+                pcm_b64 = base64.b64encode(wf.readframes(wf.getnframes())).decode("ascii")
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content.decode("utf-8"))
+                if body.get("stream"):
+                    recorded_stream.append(body)
+                    # Assert anchor WAV exists on disk when Chunk 1..N are called
+                    if len(recorded_stream) > 1:
+                        self.assertTrue(Path(body["voice_ref"]).is_file())
+                    sse = (
+                        f"data: {json.dumps({'sample_rate': 24000, 'channels': 1, 'audio': pcm_b64})}\n\n"
+                        f"data: {json.dumps({'type': 'speech.audio.done'})}\n\n"
+                    ).encode("utf-8")
+                    return httpx.Response(200, content=sse, headers={"Content-Type": "text/event-stream"})
+                recorded_offline.append(body)
+                if len(recorded_offline) > 1:
+                    self.assertTrue(Path(body["voice_ref"]).is_file())
+                return httpx.Response(200, content=fake_wav, headers={"Content-Type": "audio/wav"})
+
+            em._client = httpx.AsyncClient(base_url="http://mock.local", transport=httpx.MockTransport(handler))
+
+            async def fake_ensure():
+                return None
+
+            em.ensure_engine = fake_ensure  # type: ignore[method-assign]
+
+            async def run_all():
+                wav_out, meta = await em.generate(
+                    model_id="breeze-tts-2-q8",
+                    text=long_text,
+                    voice_desc="沉稳青年男声",
+                    seed=1234,
+                )
+                self.assertEqual(meta["seed"], 1234)
+                self.assertGreater(meta["duration"], 0.6)
+                self.assertFalse(list((root / "rt").glob("voice_anchor_*.wav")))
+
+                evs = []
+                async for ev in em.stream_generate(
+                    model_id="breeze-tts-2-q8",
+                    text=long_text,
+                    voice_desc="沉稳青年男声",
+                    seed=1234,
+                ):
+                    evs.append(ev)
+                self.assertEqual(evs[-1]["event"], "done")
+                self.assertFalse(list((root / "rt").glob("voice_anchor_*.wav")))
+                await em._client.aclose()
+
+            asyncio.run(run_all())
+
+            for label_reqs in (recorded_offline, recorded_stream):
+                self.assertEqual(len(label_reqs), len(chunks))
+                self.assertNotIn("voice_ref", label_reqs[0])
+                self.assertNotIn("reference_text", label_reqs[0]["options"])
+                for req in label_reqs[1:]:
+                    self.assertIn("voice_ref", req)
+                    self.assertEqual(req["options"]["reference_text"], chunks[0])
+                    self.assertGreaterEqual(req["options"]["text_chunk_size"], 600)
+                    self.assertEqual(req["options"]["seed"], 1234)
 
     def test_pr_trim_clip_projection(self):
         # Untouched full range

@@ -7,8 +7,10 @@ import io
 import json
 import os
 import random
+import re
 import subprocess
 import time
+import uuid
 import wave
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional
@@ -64,6 +66,92 @@ def _concat_wav_chunks(wav_list: list[bytes]) -> bytes:
         out.setframerate(params[2])
         out.writeframes(b"".join(frames_out))
     return buf.getvalue()
+
+
+_SENTENCE_SPLIT_RE = re.compile(r"[^。！？!?；;\n]+[。！？!?；;\n]*|\n+")
+_CLAUSE_SPLIT_RE = re.compile(r"[^，、,;：:]+[，、,;：:]*")
+
+
+def _split_long_piece(piece: str, limit: int) -> list[str]:
+    if len(piece) <= limit:
+        return [piece]
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.findall(piece) if c.strip()] or [piece]
+    out: list[str] = []
+    cur = ""
+    for cl in clauses:
+        if len(cl) > limit:
+            if cur:
+                out.append(cur)
+                cur = ""
+            for i in range(0, len(cl), limit):
+                out.append(cl[i : i + limit])
+            continue
+        if cur and len(cur) + len(cl) > limit:
+            out.append(cur)
+            cur = cl
+        else:
+            cur = f"{cur}{cl}" if cur else cl
+    if cur:
+        out.append(cur)
+    return out or [piece]
+
+
+def split_text_for_voice_lock(text: str, *, anchor_max: int = 85, chunk_max: int = 160) -> list[str]:
+    """Split long TTS text into an initial ~4-12s voice-anchor chunk followed by uniform chunks."""
+    clean = re.sub(r"[ \t]+", " ", (text or "").strip())
+    clean = re.sub(r"\n{2,}", "\n", clean)
+    if not clean:
+        return []
+    if chunk_max <= 0 or len(clean) <= chunk_max:
+        return [clean]
+
+    raw_sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.findall(clean) if s.strip()]
+    units: list[str] = []
+    for sent in raw_sentences:
+        units.extend(_split_long_piece(sent, anchor_max if not units else chunk_max))
+    if not units:
+        return [clean]
+
+    chunks: list[str] = []
+    anchor = ""
+    idx = 0
+    while idx < len(units):
+        u = units[idx]
+        if not anchor:
+            if len(u) > anchor_max:
+                sub = _split_long_piece(u, anchor_max)
+                anchor = sub[0]
+                units = sub[1:] + units[idx + 1 :]
+                idx = 0
+                break
+            anchor = u
+            idx += 1
+        elif len(anchor) + len(u) <= anchor_max:
+            anchor += (" " if anchor[-1].isascii() and u[0].isascii() else "") + u
+            idx += 1
+        else:
+            break
+    chunks.append(anchor)
+
+    cur = ""
+    for u in units[idx:]:
+        if len(u) > chunk_max:
+            for sub in _split_long_piece(u, chunk_max):
+                if cur and len(cur) + len(sub) > chunk_max:
+                    chunks.append(cur)
+                    cur = sub
+                else:
+                    cur = (f"{cur} {sub}" if (cur and cur[-1].isascii() and sub[0].isascii()) else f"{cur}{sub}") if cur else sub
+            continue
+        sep = " " if (cur and cur[-1].isascii() and u[0].isascii()) else ""
+        if cur and len(cur) + len(sep) + len(u) > chunk_max:
+            chunks.append(cur)
+            cur = u
+        else:
+            cur = f"{cur}{sep}{u}" if cur else u
+    if cur:
+        chunks.append(cur)
+    return chunks or [clean]
 
 
 class EngineManager:
@@ -193,7 +281,7 @@ class EngineManager:
 
             engine_bin = self.settings.engine_bin
             if not engine_bin or not engine_bin.is_file():
-                raise EngineError("未找到 audiocpp_server.exe，请检查 YoVoice 引擎路径配置")
+                raise EngineError("未找到 audio.cpp 推理引擎 (audiocpp_server.exe)，请从 https://github.com/0xShug0/audio.cpp/releases 下载并解压到 audio_service/engine/，或在配置中指定 engine_bin")
             if not any(m["installed"] for m in self.list_models()):
                 raise EngineError(f"在 {self.settings.models_dir} 未找到可用的语音模型文件")
 
@@ -266,6 +354,8 @@ class EngineManager:
         options: Optional[dict[str, Any]],
         *,
         stream: bool = False,
+        voice_ref_path: Optional[str] = None,
+        reference_text: Optional[str] = None,
     ) -> tuple[dict[str, Any], int, bool]:
         """Build audiocpp_server /v1/audio/speech payload.
 
@@ -310,16 +400,61 @@ class EngineManager:
                 if merged.get(k) is not None:
                     req_opts[k] = float(merged[k])
 
+        if voice_ref_path and reference_text:
+            req_opts["reference_text"] = reference_text
+
         payload: dict[str, Any] = {
             "model": model["key"],
             "input": text,
             "response_format": "pcm" if stream else "wav",
             "options": req_opts,
         }
+        if voice_ref_path:
+            payload["voice_ref"] = voice_ref_path
         if stream:
             payload["stream"] = True
             payload["stream_format"] = "sse"
         return payload, used_seed, split_endline
+
+    def _prepare_chunks(
+        self,
+        model: dict[str, Any],
+        clean_text: str,
+        options: Optional[dict[str, Any]],
+        split_endline: bool,
+    ) -> list[str]:
+        merged = {**model["defaults"], **(options or {})}
+        if model["family"] == "breeze_tts":
+            chunk_mode = str(merged.get("text_chunk_mode") or "").strip()
+            if chunk_mode == "endline":
+                return [ln.strip() for ln in clean_text.splitlines() if ln.strip()] or [clean_text]
+            eff_size = int(merged.get("text_chunk_size") or 0)
+            if eff_size > 0 and len(clean_text) > eff_size:
+                return split_text_for_voice_lock(clean_text, anchor_max=85, chunk_max=eff_size)
+            return [clean_text]
+        if split_endline:
+            return [ln.strip() for ln in clean_text.splitlines() if ln.strip()] or [clean_text]
+        return [clean_text]
+
+    @staticmethod
+    def _chunk_payload(
+        base_payload: dict[str, Any],
+        model: dict[str, Any],
+        chunk_text: str,
+        idx: int,
+        chunks: list[str],
+        used_seed: int,
+        anchor_wav_path: Optional[Path] = None,
+    ) -> dict[str, Any]:
+        opts = {**base_payload["options"], "seed": used_seed}
+        sub = {**base_payload, "input": chunk_text, "options": opts}
+        if model["family"] == "breeze_tts" and len(chunks) > 1:
+            # Prevent audiocpp_server from internally re-splitting any voice-locked chunk
+            opts["text_chunk_size"] = max(600, len(chunk_text) + 64)
+            if idx > 0 and anchor_wav_path is not None:
+                sub["voice_ref"] = str(anchor_wav_path)
+                opts["reference_text"] = chunks[0]
+        return sub
 
     async def generate(
         self,
@@ -342,21 +477,17 @@ class EngineManager:
         async with self._lock:
             self._in_flight += 1
             self._last_activity = time.monotonic()
+            anchor_path: Optional[Path] = None
             try:
                 await self.ensure_engine()
                 payload, used_seed, split_endline = self._build_payload(
                     model, clean_text, voice_desc, seed, options, stream=False
                 )
-                lines = [ln.strip() for ln in clean_text.splitlines() if ln.strip()] if split_endline else [clean_text]
-                if not lines:
-                    lines = [clean_text]
+                chunks = self._prepare_chunks(model, clean_text, options, split_endline)
 
                 wav_parts: list[bytes] = []
-                for idx, chunk_text in enumerate(lines):
-                    sub_payload = {**payload, "input": chunk_text}
-                    if idx > 0:
-                        # Advance seed deterministically across split lines while keeping reproducibility
-                        sub_payload["options"] = {**payload["options"], "seed": (used_seed + idx) & 0x7FFFFFFF}
+                for idx, chunk_text in enumerate(chunks):
+                    sub_payload = self._chunk_payload(payload, model, chunk_text, idx, chunks, used_seed, anchor_path)
                     r = await self._http().post("/v1/audio/speech", json=sub_payload)
                     if r.status_code != 200:
                         detail = r.text.strip()
@@ -367,6 +498,10 @@ class EngineManager:
                             pass
                         raise EngineError(f"语音生成失败（HTTP {r.status_code}）：{detail[:300]}")
                     wav_parts.append(r.content)
+                    if idx == 0 and len(chunks) > 1 and model["family"] == "breeze_tts":
+                        self.settings.runtime_dir.mkdir(parents=True, exist_ok=True)
+                        anchor_path = self.settings.runtime_dir / f"voice_anchor_{uuid.uuid4().hex[:12]}.wav"
+                        anchor_path.write_bytes(r.content)
 
                 wav_bytes = _concat_wav_chunks(wav_parts)
                 duration, sr, ch = _parse_wav_info(wav_bytes)
@@ -379,6 +514,11 @@ class EngineManager:
                     "channels": ch,
                 }
             finally:
+                if anchor_path is not None:
+                    try:
+                        anchor_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
                 self._in_flight -= 1
                 self._last_activity = time.monotonic()
 
@@ -404,14 +544,13 @@ class EngineManager:
         async with self._lock:
             self._in_flight += 1
             self._last_activity = time.monotonic()
+            anchor_path: Optional[Path] = None
             try:
                 await self.ensure_engine()
                 payload, used_seed, split_endline = self._build_payload(
                     model, clean_text, voice_desc, seed, options, stream=True
                 )
-                lines = [ln.strip() for ln in clean_text.splitlines() if ln.strip()] if split_endline else [clean_text]
-                if not lines:
-                    lines = [clean_text]
+                chunks = self._prepare_chunks(model, clean_text, options, split_endline)
                 sample_rate = 24000
                 channels = 1
                 pcm_chunks: list[bytes] = []
@@ -419,10 +558,9 @@ class EngineManager:
                 stream_ok = False
 
                 try:
-                    for idx, chunk_text in enumerate(lines):
-                        sub_payload = {**payload, "input": chunk_text}
-                        if idx > 0:
-                            sub_payload["options"] = {**payload["options"], "seed": (used_seed + idx) & 0x7FFFFFFF}
+                    for idx, chunk_text in enumerate(chunks):
+                        sub_payload = self._chunk_payload(payload, model, chunk_text, idx, chunks, used_seed, anchor_path)
+                        chunk_pcm: list[bytes] = []
                         async with self._http().stream("POST", "/v1/audio/speech", json=sub_payload) as resp:
                             if resp.status_code == 200 and "text/event-stream" in (resp.headers.get("content-type") or ""):
                                 stream_ok = True
@@ -459,6 +597,8 @@ class EngineManager:
                                                 if isinstance(audio_b64, str) and audio_b64:
                                                     pcm_raw = base64.b64decode(audio_b64)
                                                     pcm_chunks.append(pcm_raw)
+                                                    if idx == 0:
+                                                        chunk_pcm.append(pcm_raw)
                                                     yield {
                                                         "event": "chunk",
                                                         "data": {
@@ -470,7 +610,13 @@ class EngineManager:
                                         continue
                                     if line.startswith("data:"):
                                         data_lines.append(line[5:].strip())
-                            elif resp.status_code == 200 and len(lines) == 1:
+                                if idx == 0 and len(chunks) > 1 and model["family"] == "breeze_tts" and chunk_pcm:
+                                    self.settings.runtime_dir.mkdir(parents=True, exist_ok=True)
+                                    anchor_path = self.settings.runtime_dir / f"voice_anchor_{uuid.uuid4().hex[:12]}.wav"
+                                    anchor_path.write_bytes(
+                                        _wrap_pcm_as_wav(b"".join(chunk_pcm), sample_rate=sample_rate, channels=channels)
+                                    )
+                            elif resp.status_code == 200 and len(chunks) == 1:
                                 wav_bytes = await resp.aread()
                                 dur, sr, ch = _parse_wav_info(wav_bytes)
                                 yield {
@@ -520,21 +666,20 @@ class EngineManager:
                     return
 
                 # Fallback to standard offline generation if SSE streaming isn't enabled on this model mode
-                off_payload, _, split_endline = self._build_payload(
+                off_payload, _, _ = self._build_payload(
                     model, clean_text, voice_desc, used_seed, options, stream=False
                 )
-                lines = [ln.strip() for ln in clean_text.splitlines() if ln.strip()] if split_endline else [clean_text]
-                if not lines:
-                    lines = [clean_text]
                 wav_parts: list[bytes] = []
-                for idx, chunk_text in enumerate(lines):
-                    sub_payload = {**off_payload, "input": chunk_text}
-                    if idx > 0:
-                        sub_payload["options"] = {**off_payload["options"], "seed": (used_seed + idx) & 0x7FFFFFFF}
+                for idx, chunk_text in enumerate(chunks):
+                    sub_payload = self._chunk_payload(off_payload, model, chunk_text, idx, chunks, used_seed, anchor_path)
                     r = await self._http().post("/v1/audio/speech", json=sub_payload)
                     if r.status_code != 200:
                         raise EngineError(f"语音生成失败（HTTP {r.status_code}）：{r.text[:300]}")
                     wav_parts.append(r.content)
+                    if idx == 0 and len(chunks) > 1 and model["family"] == "breeze_tts":
+                        self.settings.runtime_dir.mkdir(parents=True, exist_ok=True)
+                        anchor_path = self.settings.runtime_dir / f"voice_anchor_{uuid.uuid4().hex[:12]}.wav"
+                        anchor_path.write_bytes(r.content)
                 wav_bytes = _concat_wav_chunks(wav_parts)
                 dur, sr, ch = _parse_wav_info(wav_bytes)
                 yield {
@@ -560,5 +705,10 @@ class EngineManager:
                     },
                 }
             finally:
+                if anchor_path is not None:
+                    try:
+                        anchor_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
                 self._in_flight -= 1
                 self._last_activity = time.monotonic()

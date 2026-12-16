@@ -17,7 +17,7 @@ export const FALLBACK_AUDIO_MODELS: AudioModelInfo[] = [
     defaults: {
       text_chunk_size: 160,
       text_chunk_mode: 'default',
-      max_tokens: 900,
+      max_tokens: 1500,
       guidance_scale: 1.0,
       temperature: 0.9,
       depth_temperature: 0.9,
@@ -34,7 +34,7 @@ export const FALLBACK_AUDIO_MODELS: AudioModelInfo[] = [
         values: ['default', 'tag_aware', 'japanese', 'endline'],
         valueLabels: { default: '按句分段', tag_aware: '保留标签', japanese: '日语分段', endline: '按行分段' },
       },
-      { key: 'max_tokens', label: '最大生成长度', type: 'number', default: 900, min: 50, max: 1500, step: 1 },
+      { key: 'max_tokens', label: '最大生成长度', type: 'number', default: 1500, min: 50, max: 1500, step: 1 },
       { key: 'guidance_scale', label: '引导强度', type: 'number', default: 1.0, min: 1.0, max: 5.0, step: 0.1 },
       { key: 'temperature', label: '温度', type: 'number', default: 0.9, min: 0.05, max: 2.0, step: 0.05 },
       { key: 'depth_temperature', label: '细节解码温度', type: 'number', default: 0.9, min: 0.05, max: 2.0, step: 0.05 },
@@ -50,7 +50,7 @@ export const FALLBACK_AUDIO_MODELS: AudioModelInfo[] = [
     installed: true,
     defaults: {
       text_chunk_size: 8192,
-      text_chunk_mode: 'endline',
+      text_chunk_mode: 'default',
       max_tokens: 8192,
       do_sample: true,
       temperature: 0.9,
@@ -68,7 +68,7 @@ export const FALLBACK_AUDIO_MODELS: AudioModelInfo[] = [
         key: 'text_chunk_mode',
         label: '分段方式',
         type: 'select',
-        default: 'endline',
+        default: 'default',
         values: ['default', 'tag_aware', 'japanese', 'endline'],
         valueLabels: { default: '按句分段', tag_aware: '保留标签', japanese: '日语分段', endline: '按行分段' },
       },
@@ -402,7 +402,7 @@ export const AudioGenNode = memo(function AudioGenNode({ id, data, selected }: N
       </div>
 
       <div className="agen-stream-bar nodrag">
-        <span className="agen-stream-label">边生成边试听</span>
+        <span className="agen-stream-label">生成时试听</span>
         <button
           className={`switch${data.streamPreview ? ' on' : ''}`}
           role="switch"
@@ -480,7 +480,7 @@ export const AudioGenNode = memo(function AudioGenNode({ id, data, selected }: N
         <div className="status-out nodrag nowheel">
           {data.notice && <div className="hint warn">{data.notice}</div>}
           {loadErr && <div className="hint warn">无法连接音频服务：{loadErr}</div>}
-          {model && !model.installed && <div className="hint warn">未找到本地模型 {model.name}（请检查 C:\Users\ORICO\.yovoice\models）</div>}
+          {model && !model.installed && <div className="hint warn">未找到本地模型 {model.name}（请在控制台「子服务」中检查语音模型目录）</div>}
           {visibleJobs.length > 0 && (
             <ul className="jobs">{visibleJobs.map(j => <li key={j.id} className={j.status}>{j.error || '失败'}</li>)}</ul>
           )}

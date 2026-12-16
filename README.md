@@ -75,7 +75,7 @@ cd web && npm run dev                  # 前端开发服务器 :5180，/api 代�
 - **连图**和生成卡片一样：从图片 / 参考集合连到视频卡片。「参考图用法」默认自动：1 张 = 首帧，2 张 = 首尾帧，3 张以上 = 参考图；也可以设成全部作参考图。
   参考图的 `<Picture N>` 引用（输入 `@`）同样可用。选中图片后选择条里的「做成视频」会新建一张已连好线的视频卡片。
 - 结果是画布上的**视频节点**（可直接播放、下载），任务在服务端运行，关掉页面不丢；取消卡片或删除占位节点会同时取消云端任务。
-- 视频文件和图片一样存在 `data/assets/`，随画板 zip 导出 / 导入；清理图片时，画板上还在用的视频会保留。
+- 视频文件和图片一样存在 `data/assets/`，随画板 zip 导出 / 导入；清理回收站时，画板上还在用的视频会保留。
 
 ## 聚合API（唯一的生成后端）
 
@@ -90,3 +90,10 @@ cd web && npm run dev                  # 前端开发服务器 :5180，/api 代�
 - 旧画板里存的模型（如 `gemini-3.1-flash-image`、`gpt-image`）会自动对应到新的模型，不用改。
 - 旧版 `config.json` 里的 `cloud_base_url` / `cloud_api_key` / `cloud_timeout` 仍然认；Flow / ChatGPT 的直连设置（`flow_base_url`、`gpt_base_url` 等）已不再使用，保存设置时会清掉（原文件留一份 `config.json.before-gateway`）。
 - 以前直连 Flow / ChatGPT 的代码留在 `legacy/` 里备查（里面有从未提交过的 `gpt.py`），确认没问题后可以整个删掉。
+
+## 本地语音生成与编辑（audio.cpp）
+
+画布内置语音生成与 PR 风格音频剪辑 / 变速变调功能，由独立子服务 `audio_service/` 托管，支持按需自动拉起与空闲自动卸载显存。
+
+- **开源推理引擎**：基于 ShugoAI LLC 开源的 **`audio.cpp`**（`audiocpp_server`，Apache License 2.0），仓库地址：<https://github.com/0xShug0/audio.cpp>。
+- **安装说明与协议声明**：请参见 [audio_service/README.md](audio_service/README.md) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

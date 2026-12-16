@@ -9,4 +9,6 @@ logs/
 config.json.*
 audio_service/runtime/
 audio_service/workspace_data/
+audio_service/engine/
+audio_service/models/
 upscale_service/runtime/

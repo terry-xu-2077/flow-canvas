@@ -177,8 +177,8 @@ class Console:
         top = ctk.CTkFrame(r, fg_color="transparent")
         top.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 8))
         ctk.CTkLabel(top, text="Terry Flow", font=("Microsoft YaHei UI", 20, "bold"), text_color=TEXT).pack(side="left")
-        for text, cmd in (("设置", self.open_settings), ("清理图片", self.clean_assets), ("清空日志", self.clear_log), ("重启服务", self.restart), ("打开网页", self.open_web)):
-            ctk.CTkButton(top, text=text, width=84, height=30, fg_color=CARD, hover_color=EDGE, border_width=1, border_color=EDGE,
+        for text, cmd in (("设置", self.open_settings), ("清理回收站", self.clean_assets), ("清空日志", self.clear_log), ("重启服务", self.restart), ("打开网页", self.open_web)):
+            ctk.CTkButton(top, text=text, width=96 if len(text) > 4 else 84, height=30, fg_color=CARD, hover_color=EDGE, border_width=1, border_color=EDGE,
                           text_color=TEXT, command=cmd).pack(side="right", padx=(8, 0))
 
         cards = ctk.CTkFrame(r, fg_color="transparent")
@@ -521,7 +521,7 @@ class Console:
         sr += 1
 
         label(sub_scroll, "语音模型目录").grid(row=sr, column=0, sticky="w", padx=8, pady=5)
-        au_dir_e = entry(sub_scroll, au_raw.get("models_dir") or s.audio_models_dir or r"C:\Users\ORICO\.yovoice\models", 360)
+        au_dir_e = entry(sub_scroll, au_raw.get("models_dir") or s.audio_models_dir or str(ROOT / "audio_service" / "models"), 360)
         au_dir_e.grid(row=sr, column=1, sticky="w", pady=5)
         ctk.CTkButton(sub_scroll, text="浏览", width=60, height=28, fg_color=EDGE, hover_color="#4a4a4a",
                       command=lambda: pick_dir(au_dir_e, "选择语音模型目录")).grid(row=sr, column=2, sticky="w", padx=4)
@@ -621,26 +621,26 @@ class Console:
                       command=win.destroy).pack(side="right", padx=8)
 
     def clean_assets(self) -> None:
-        dlg = ctk.CTkInputDialog(text="清理多少天前、没有被任何画板、头像或进行中任务使用的图片？\n（单位：天，最短 1 天）", title="清理未使用的图片")
+        dlg = ctk.CTkInputDialog(text="清理回收站中多少天前、没有被任何画板、头像或进行中任务使用的素材？\n（单位：天，最短 1 天）", title="清理回收站")
         raw = (dlg.get_input() or "").strip()
         if not raw:
             return
         try:
             days = max(1.0, float(raw))
         except ValueError:
-            messagebox.showerror("清理", "请输入数字（天数）")
+            messagebox.showerror("清理回收站", "请输入数字（天数）")
             return
         res = cleanup.scan(self.settings, days)
         mb = res.bytes / 1048576
         if not res.ids:
-            messagebox.showinfo("清理", f"没有可清理的图片。\n图片共 {res.total_files} 张，其中 {res.kept_young} 张未被使用但不足 {days:g} 天。")
+            messagebox.showinfo("清理回收站", f"回收站中没有可清理的素材。\n素材共 {res.total_files} 个，其中 {res.kept_young} 个未被使用但不足 {days:g} 天。")
             return
-        if not messagebox.askyesno("清理", f"找到 {len(res.ids)} 张未使用的图片（共 {mb:.1f} MB），都已超过 {days:g} 天。\n"
-                                         f"删除后无法恢复，确定删除吗？"):
+        if not messagebox.askyesno("清理回收站", f"找到 {len(res.ids)} 个未使用的素材（共 {mb:.1f} MB），都已超过 {days:g} 天。\n"
+                                          f"删除后无法恢复，确定删除吗？"):
             return
         n, freed = cleanup.delete(self.settings, res.ids)
-        logging.getLogger("uvicorn.error").info("清理未使用图片：删除 %d 张，释放 %.1f MB", n, freed / 1048576)
-        messagebox.showinfo("清理", f"已删除 {n} 张，释放 {freed / 1048576:.1f} MB。")
+        logging.getLogger("uvicorn.error").info("清理回收站：删除 %d 个素材，释放 %.1f MB", n, freed / 1048576)
+        messagebox.showinfo("清理回收站", f"已删除 {n} 个，释放 {freed / 1048576:.1f} MB。")
 
     def restart(self, confirm: bool = True) -> None:
         if confirm and not messagebox.askyesno("重启服务", "重启会中断正在进行的请求，确定吗？"):

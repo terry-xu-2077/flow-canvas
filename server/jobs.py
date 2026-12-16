@@ -430,7 +430,7 @@ class JobRunner:
                     "options": acfg.get("options") or {},
                 }
                 if stream_buf is not None:
-                    await self._progress(job_id, "边生成边试听中…")
+                    await self._progress(job_id, "试听中…")
                     wav_bytes = b""
                     meta: dict = {}
                     async for ev in self.audio.stream_generate(payload):

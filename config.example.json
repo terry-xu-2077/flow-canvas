@@ -21,6 +21,8 @@
   "audio_service": {
     "url": "http://127.0.0.1:8875",
     "auto_start": true,
-    "idle_unload_minutes": 5
+    "idle_unload_minutes": 5,
+    "models_dir": "",
+    "engine_bin": ""
   }
 }
