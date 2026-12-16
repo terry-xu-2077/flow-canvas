@@ -8,9 +8,11 @@ import '@xyflow/react/dist/style.css'
 import { api, assetUrl, downloadUrl, type JobInfo, type ModelInfo, type UpscaleInfo, type UpscaleOption } from './api'
 import { CanvasContext } from './CanvasContext'
 import { copyAssetImage, imageFromHtml, recallCopied, rememberCopied } from './clipboard'
-import { BananaIcon, BrandMark, CollectionIcon, ImageIcon, LayersIcon, MarkIcon, VideoIcon } from './icons'
+import { AudioIcon, BananaIcon, BrandMark, CollectionIcon, CopyIcon, DownloadIcon, ImageIcon, LayersIcon, MarkIcon, SparkleIcon, TrashIcon, VideoIcon, WaveIcon, WhiteboardIcon } from './icons'
 import MarkupEditor from './MarkupEditor'
 import ComposeEditor from './ComposeEditor'
+import AudioEditor, { type AudioEditorSaveResult } from './AudioEditor'
+import { FALLBACK_AUDIO_MODELS } from './AudioNodes'
 import { nodeTypes } from './nodes'
 import { pickQuality } from './quality'
 import { edgeTypes } from './DeletableEdge'
@@ -18,15 +20,51 @@ import UsageBadge from './UsageBadge'
 import CloudBadge from './CloudBadge'
 import { UserMenu } from './UserMenu'
 import { Library } from './Library'
+import { ContextMenu, type ContextMenuItem } from './board/ContextMenu'
 import { LayersPanel } from './board/LayersPanel'
+import { flowResultLayers, snapshotFlowLayers } from './board/flowLayers'
 import {
   edgeBase, FINAL, findFree, GEN_EST_HEIGHT, type Guides, imgHeight, MAX_CARD_WIDTH, NO_GUIDES,
   nodeBox, ratioSize, RESULT_WIDTH, resultHeight, resultWidth, SIZE_LONG, snapToNodes, uid, videoRatio,
 } from './board/geometry'
 import { collectRefs, numberedRefs, prepareRefs, serialize } from './board/refs'
 import {
-  GEN_HEIGHT, GEN_WIDTH, IMAGE_WIDTH, REFSET_WIDTH, VIDEO_WIDTH, type VGenNodeType, type VideoNodeType, type CanvasActions, type RefsetNodeType, type Slot, type CanvasNode, type GenNodeType, type ImageNodeType, type JobState, type Markup, type ComposeData, type ComposeLayer,
+  AGEN_HEIGHT, AGEN_WIDTH, AUDIO_HEIGHT, AUDIO_WIDTH, GEN_HEIGHT, GEN_WIDTH, IMAGE_WIDTH, REFSET_WIDTH, VIDEO_WIDTH,
+  type AGenNodeType, type AudioEditData, type AudioGenSpec, type AudioNodeType,
+  type VGenNodeType, type VideoNodeType, type CanvasActions, type RefsetNodeType, type Slot, type CanvasNode, type GenNodeType, type ImageNodeType, type JobState, type Markup, type ComposeData, type ComposeLayer, type ImageGenSpec, type VideoGenSpec, type UpscaleSpec,
 } from './types'
+
+const WHITEBOARD_W = 1280
+const WHITEBOARD_H = 720
+const WHITEBOARD_CARD_W = 320
+
+let blankWhiteboardPromise: Promise<{ id: string; w: number; h: number }> | null = null
+function ensureBlankWhiteboard() {
+  if (!blankWhiteboardPromise) {
+    blankWhiteboardPromise = (async () => {
+      const c = document.createElement('canvas')
+      c.width = WHITEBOARD_W
+      c.height = WHITEBOARD_H
+      const ctx = c.getContext('2d')!
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(0, 0, WHITEBOARD_W, WHITEBOARD_H)
+      const blob = await new Promise<Blob>((ok, no) =>
+        c.toBlob(b => (b ? ok(b) : no(new Error('创建白板失败'))), 'image/png'),
+      )
+      const info = await api.uploadAsset(blob)
+      return { id: info.id, w: info.w, h: info.h }
+    })().catch(e => {
+      blankWhiteboardPromise = null
+      throw e
+    })
+  }
+  return blankWhiteboardPromise
+}
+
+type ContextMenuState =
+  | { kind: 'pane'; x: number; y: number; flowPos: { x: number; y: number } }
+  | { kind: 'node'; x: number; y: number; nodeId: string }
+  | { kind: 'selection'; x: number; y: number }
 
 function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }) {
   const rf = useReactFlow()
@@ -45,6 +83,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
   const [loadError, setLoadError] = useState('')
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'error' | 'conflict'>('saved')
   const [previewId, setPreviewId] = useState<string | null>(null)
+  const [audioEditId, setAudioEditId] = useState<string | null>(null)
   const [busyUploads, setBusyUploads] = useState(0)
   const [layersOpen, setLayersOpen] = useState(false)
   const [libOpen, setLibOpen] = useState(false)
@@ -57,6 +96,9 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     return () => clearTimeout(t)
   }, [toast])
   const [dropMenu, setDropMenu] = useState<{ files: File[]; at?: { x: number; y: number }; x: number; y: number } | null>(null)
+  const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null)
+  const rightDown = useRef<{ x: number; y: number } | null>(null)
+  const uploadAtRef = useRef<{ x: number; y: number } | undefined>(undefined)
   const [snapOn, setSnapOn] = useState(() => localStorage.getItem('fc_snap') === '1')
   const [guides, setGuides] = useState<Guides>(NO_GUIDES)
   const nodesRef = useRef<CanvasNode[]>([])
@@ -83,8 +125,8 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
       const d = b.data || {}
       // Boards saved before nodes were resizable have no stored size: give them the default one.
       const loadedNodes = ((d.nodes || []) as CanvasNode[]).map(n => {
-        const width = n.width ?? (n.type === 'image' ? IMAGE_WIDTH : n.type === 'video' ? VIDEO_WIDTH : n.type === 'refset' ? REFSET_WIDTH : GEN_WIDTH)
-        const height = n.height ?? (n.type === 'image' || n.type === 'video' ? Math.round((width * n.data.h) / n.data.w) : n.type === 'refset' ? 220 : GEN_HEIGHT)
+        const width = n.width ?? (n.type === 'image' ? IMAGE_WIDTH : n.type === 'video' ? VIDEO_WIDTH : n.type === 'audio' ? AUDIO_WIDTH : n.type === 'agen' ? AGEN_WIDTH : n.type === 'refset' ? REFSET_WIDTH : GEN_WIDTH)
+        const height = n.height ?? (n.type === 'image' || n.type === 'video' ? Math.round((width * n.data.h) / n.data.w) : n.type === 'audio' ? AUDIO_HEIGHT : n.type === 'agen' ? AGEN_HEIGHT : n.type === 'refset' ? 220 : GEN_HEIGHT)
         // image cards that grew huge (older enlarge results) are brought back to a size that can be grabbed
         if (n.type === 'image' && width > 1000 && n.data.w && n.data.h) {
           return { ...n, width: MAX_CARD_WIDTH, height: Math.round((MAX_CARD_WIDTH * n.data.h) / n.data.w) } as CanvasNode
@@ -272,6 +314,14 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     data: { prompt: '', model: '', ratio: '16:9', resolution: '', duration: 0, sound: true, mode: 'auto', count: 1, jobs: [], handled: [] },
   }), [])
 
+  const newAudioGenNode = useCallback((x: number, y: number): AGenNodeType => ({
+    id: uid('a'), type: 'agen', position: { x, y }, width: AGEN_WIDTH, height: AGEN_HEIGHT,
+    data: {
+      text: '', voiceDesc: '', model: FALLBACK_AUDIO_MODELS[0].key, seed: -1, streamPreview: false, count: 1,
+      jobs: [], handled: [],
+    },
+  }), [])
+
   const newImageNode = (assetId: string, w: number, h: number, x: number, y: number, prompt?: string): ImageNodeType => ({
     id: uid('i'), type: 'image', position: { x, y }, width: IMAGE_WIDTH, height: imgHeight(w, h), data: { assetId, w, h, prompt },
   })
@@ -352,29 +402,38 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
   // wired to the same images/collections, with the same <Picture N> numbering). `at` gives the new positions;
   // without it the copy goes into free space next to the original.
   const cloneGens = useCallback((ids: string[], at?: Record<string, { x: number; y: number }>, keepSelection = false) => {
-    const src = nodesRef.current.filter((n): n is GenNodeType => n.type === 'gen' && ids.includes(n.id))
+    const src = nodesRef.current.filter((n): n is GenNodeType | AGenNodeType => (n.type === 'gen' || n.type === 'agen') && ids.includes(n.id))
     const made: Record<string, string> = {} // original id -> copy id
     if (!src.length) return made
     const placed: CanvasNode[] = []
-    const copies: GenNodeType[] = []
+    const copies: (GenNodeType | AGenNodeType)[] = []
     const edges: Edge[] = []
     for (const o of src) {
       const b = nodeBox(o)
       const pos = at?.[o.id] ?? findFree([...nodesRef.current, ...placed], o.position.x + b.w + 40, o.position.y, b.w, b.h)
-      const { prompt, model, ratio, size, quality, count, refIds, onlyRefs } = o.data
-      const copy: GenNodeType = {
-        id: uid('g'), type: 'gen', position: pos, width: o.width ?? b.w, height: o.height ?? b.h, selected: !keepSelection,
-        data: { prompt, model, ratio, size, quality, count, jobs: [], handled: [], refIds: refIds ? [...refIds] : undefined, onlyRefs },
+      let copy: GenNodeType | AGenNodeType
+      if (o.type === 'agen') {
+        const { text, voiceDesc, model, seed, streamPreview, count, modelOptions } = o.data
+        copy = {
+          id: uid('a'), type: 'agen', position: pos, width: o.width ?? b.w, height: o.height ?? b.h, selected: !keepSelection,
+          data: { text, voiceDesc, model, seed, streamPreview, count, modelOptions: modelOptions ? structuredClone(modelOptions) : undefined, jobs: [], handled: [] },
+        }
+      } else {
+        const { prompt, model, ratio, size, quality, count, refIds, onlyRefs } = o.data
+        copy = {
+          id: uid('g'), type: 'gen', position: pos, width: o.width ?? b.w, height: o.height ?? b.h, selected: !keepSelection,
+          data: { prompt, model, ratio, size, quality, count, jobs: [], handled: [], refIds: refIds ? [...refIds] : undefined, onlyRefs },
+        }
+        for (const e of edgesRef.current) {
+          if (e.target === o.id && e.className !== 'out') edges.push({ ...edgeBase, id: uid('e'), source: e.source, target: copy.id } as Edge)
+        }
       }
       made[o.id] = copy.id
       placed.push(copy)
       copies.push(copy)
-      for (const e of edgesRef.current) {
-        if (e.target === o.id && e.className !== 'out') edges.push({ ...edgeBase, id: uid('e'), source: e.source, target: copy.id } as Edge)
-      }
     }
     setNodes(ns => [...(keepSelection ? ns : ns.map(n => (n.selected ? { ...n, selected: false } : n))), ...copies] as CanvasNode[])
-    setEdges(es => [...es, ...edges])
+    if (edges.length) setEdges(es => [...es, ...edges])
     return made
   }, [setNodes, setEdges])
 
@@ -382,6 +441,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
   // solid card stays where it was. On drop the copy takes the ghost's place; the original keeps its results.
   const altDrag = useRef<{ start: Record<string, { x: number; y: number }>; copy: Record<string, string> } | null>(null)
   const onNodeDragStart = useCallback((e: MouseEvent | TouchEvent, _node: unknown, dragged: CanvasNode[]) => {
+    setCtxMenu(null)
     dragging.current = true
     altDrag.current = null
     const gens = dragged.filter(n => n.type === 'gen')
@@ -413,19 +473,64 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     if (!moved) setEdges(es => es.filter(e => !copyIds.has(e.target)))
   }, [setNodes, setEdges])
 
-  const addGenCard = useCallback(() => {
+  const addGenCard = useCallback((at?: { x: number; y: number }) => {
     const el = document.querySelector('.react-flow')?.getBoundingClientRect()
-    const center = rf.screenToFlowPosition({ x: (el?.left ?? 0) + (el?.width ?? 800) / 2, y: (el?.top ?? 0) + (el?.height ?? 600) / 2 })
-    const spot = findFree(nodesRef.current, center.x - GEN_WIDTH / 2, center.y - GEN_EST_HEIGHT / 2, GEN_WIDTH, GEN_EST_HEIGHT)
-    setNodes(ns => [...ns, newGenNode(spot.x, spot.y)])
+    const origin = at ?? rf.screenToFlowPosition({ x: (el?.left ?? 0) + (el?.width ?? 800) / 2, y: (el?.top ?? 0) + (el?.height ?? 600) / 2 })
+    const x = at ? origin.x : origin.x - GEN_WIDTH / 2
+    const y = at ? origin.y : origin.y - GEN_EST_HEIGHT / 2
+    const spot = findFree(nodesRef.current, x, y, GEN_WIDTH, GEN_EST_HEIGHT)
+    setNodes(ns => [...ns.map(n => (n.selected ? { ...n, selected: false } : n)), { ...newGenNode(spot.x, spot.y), selected: true }] as CanvasNode[])
   }, [rf, setNodes, newGenNode])
 
-  const addVideoCard = useCallback(() => {
+  const addVideoCard = useCallback((at?: { x: number; y: number }) => {
     const el = document.querySelector('.react-flow')?.getBoundingClientRect()
-    const center = rf.screenToFlowPosition({ x: (el?.left ?? 0) + (el?.width ?? 800) / 2, y: (el?.top ?? 0) + (el?.height ?? 600) / 2 })
-    const spot = findFree(nodesRef.current, center.x - GEN_WIDTH / 2, center.y - GEN_EST_HEIGHT / 2, GEN_WIDTH, GEN_EST_HEIGHT)
+    const origin = at ?? rf.screenToFlowPosition({ x: (el?.left ?? 0) + (el?.width ?? 800) / 2, y: (el?.top ?? 0) + (el?.height ?? 600) / 2 })
+    const x = at ? origin.x : origin.x - GEN_WIDTH / 2
+    const y = at ? origin.y : origin.y - GEN_EST_HEIGHT / 2
+    const spot = findFree(nodesRef.current, x, y, GEN_WIDTH, GEN_EST_HEIGHT)
     setNodes(ns => [...ns.map(n => (n.selected ? { ...n, selected: false } : n)), { ...newVideoGenNode(spot.x, spot.y), selected: true }] as CanvasNode[])
   }, [rf, setNodes, newVideoGenNode])
+
+  const addAudioCard = useCallback((at?: { x: number; y: number }) => {
+    const el = document.querySelector('.react-flow')?.getBoundingClientRect()
+    const origin = at ?? rf.screenToFlowPosition({ x: (el?.left ?? 0) + (el?.width ?? 800) / 2, y: (el?.top ?? 0) + (el?.height ?? 600) / 2 })
+    const x = at ? origin.x : origin.x - AGEN_WIDTH / 2
+    const y = at ? origin.y : origin.y - AGEN_HEIGHT / 2
+    const spot = findFree(nodesRef.current, x, y, AGEN_WIDTH, AGEN_HEIGHT)
+    setNodes(ns => [...ns.map(n => (n.selected ? { ...n, selected: false } : n)), { ...newAudioGenNode(spot.x, spot.y), selected: true }] as CanvasNode[])
+  }, [rf, setNodes, newAudioGenNode])
+
+  const addWhiteboard = useCallback(async (at?: { x: number; y: number }) => {
+    try {
+      const info = await ensureBlankWhiteboard()
+      if (!mountedRef.current) return
+      const cardH = Math.round((WHITEBOARD_CARD_W * info.h) / info.w)
+      const el = document.querySelector('.react-flow')?.getBoundingClientRect()
+      const origin = at ?? rf.screenToFlowPosition({ x: (el?.left ?? 0) + (el?.width ?? 800) / 2, y: (el?.top ?? 0) + (el?.height ?? 600) / 2 })
+      const x = at ? origin.x : origin.x - WHITEBOARD_CARD_W / 2
+      const y = at ? origin.y : origin.y - cardH / 2
+      const spot = findFree(nodesRef.current, x, y, WHITEBOARD_CARD_W, cardH + 40)
+      const node: ImageNodeType = {
+        id: uid('i'),
+        type: 'image',
+        position: spot,
+        width: WHITEBOARD_CARD_W,
+        height: cardH,
+        selected: true,
+        data: {
+          assetId: info.id,
+          w: info.w,
+          h: info.h,
+          whiteboard: true,
+          label: '白板',
+          markup: { base: info.id, w: info.w, h: info.h, shapes: [] },
+        },
+      }
+      setNodes(ns => [...ns.map(n => (n.selected ? { ...n, selected: false } : n)), node] as CanvasNode[])
+    } catch (e) {
+      if (mountedRef.current) showToast(`新建白板失败：${(e as Error).message}`, true)
+    }
+  }, [rf, setNodes, showToast])
 
   // ---- uploads (button, drag & drop, paste)
   const mountedRef = useRef(true)
@@ -493,10 +598,26 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
 
   // One image goes straight onto the canvas; several ask first (loose images or one collection).
   const placeImages = useCallback((files: File[], at?: { x: number; y: number }, screen?: { x: number; y: number }) => {
+    const audios = files.filter(f => f.type.startsWith('audio/') || /\.(wav|mp3|flac|ogg|m4a)$/i.test(f.name))
+    if (audios.length) {
+      audios.forEach((f, idx) => {
+        void api.uploadAudio(f, f.name).then(info => {
+          if (!mountedRef.current) return
+          const base = at ?? rf.screenToFlowPosition({ x: window.innerWidth / 2 - AUDIO_WIDTH / 2, y: window.innerHeight / 2 - AUDIO_HEIGHT / 2 })
+          const spot = findFree(nodesRef.current, base.x + idx * 30, base.y, AUDIO_WIDTH, AUDIO_HEIGHT + 30)
+          const node: AudioNodeType = {
+            id: uid('aud_'), type: 'audio', position: spot, width: AUDIO_WIDTH, height: AUDIO_HEIGHT,
+            data: { assetId: info.id, fileName: info.file_name, duration: info.duration, sampleRate: info.sample_rate, channels: info.channels, label: info.file_name },
+          }
+          setNodes(ns => [...ns, node])
+        }).catch(e => showToast(`上传音频失败：${(e as Error).message}`, true))
+      })
+    }
     const imgs = files.filter(f => f.type.startsWith('image/'))
+    if (!imgs.length) return
     if (imgs.length < 2) { void addImages(imgs, at); return }
     setDropMenu({ files: imgs, at, x: screen?.x ?? innerWidth / 2 - 130, y: screen?.y ?? innerHeight / 2 - 60 })
-  }, [addImages])
+  }, [addImages, rf, setNodes, showToast])
 
   const addAsRefset = useCallback((files: File[], at?: { x: number; y: number }) => {
     const id = addRefset(files.map(() => ({ id: uid('s') })), at)
@@ -549,9 +670,10 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     for (const n of ns) {
       if (n.type === 'image' && (n as ImageNodeType).data.pending && (n as ImageNodeType).data.jobId) api.cancelJob((n as ImageNodeType).data.jobId!).catch(() => {})
       if (n.type === 'video' && n.data.pending && n.data.jobId) api.cancelJob(n.data.jobId).catch(() => {})
-      if (n.type === 'gen' || n.type === 'vgen') (n as GenNodeType).data.jobs.filter(j => !FINAL.has(j.status)).forEach(j => { api.cancelJob(j.id).catch(() => {}) })
+      if (n.type === 'audio' && n.data.pending && n.data.jobId) api.cancelJob(n.data.jobId).catch(() => {})
+      if (n.type === 'gen' || n.type === 'vgen' || n.type === 'agen') (n as GenNodeType).data.jobs.filter(j => !FINAL.has(j.status)).forEach(j => { api.cancelJob(j.id).catch(() => {}) })
     }
-    undoStack.current = [...undoStack.current.slice(-29), { nodes: ns.filter(n => !((n.type === 'image' || n.type === 'video') && n.data.pending)), edges: es }]
+    undoStack.current = [...undoStack.current.slice(-29), { nodes: ns.filter(n => !((n.type === 'image' || n.type === 'video' || n.type === 'audio') && n.data.pending)), edges: es }]
     showToast(ns.length ? `已删除 ${ns.length} 个节点，Ctrl+Z 撤销` : '已删除连线，Ctrl+Z 撤销')
   }, [showToast])
   const undoDelete = useCallback(() => {
@@ -600,28 +722,31 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
       if (t && (['TEXTAREA', 'INPUT', 'SELECT'].includes(t.tagName) || t.isContentEditable)) return
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'z') { e.preventDefault(); undoDelete(); return }
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'd') {
-        const ids = nodesRef.current.filter(n => n.selected && n.type === 'gen').map(n => n.id)
+        const ids = nodesRef.current.filter(n => n.selected && (n.type === 'gen' || n.type === 'agen')).map(n => n.id)
         if (ids.length) { e.preventDefault(); cloneGens(ids) }
         return
       }
       if (e.ctrlKey || e.metaKey || e.altKey) return
       const k = e.key.toLowerCase()
-      if (k === 'escape') { setPreviewId(null); setDropMenu(null); return }
-      if (previewId) return
+      if (k === 'escape') { setPreviewId(null); setDropMenu(null); setCtxMenu(null); return }
+      if (previewId || audioEditId) return
       if (k === 'a') { e.preventDefault(); addGenCard() }
-      else if (k === 'u') { e.preventDefault(); fileInput.current?.click() }
+      else if (k === 'u') { e.preventDefault(); uploadAtRef.current = undefined; fileInput.current?.click() }
       else if (k === 'r') { e.preventDefault(); addRefset() }
       else if (k === 'v') { e.preventDefault(); addVideoCard() }
+      else if (k === 's') { e.preventDefault(); addAudioCard() }
+      else if (k === 'w') { e.preventDefault(); void addWhiteboard() }
       else if (k === 'f') { e.preventDefault(); fitAll() }
       else if (k === 'l') { e.preventDefault(); setLayersOpen(o => !o) }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [addGenCard, addRefset, addVideoCard, fitAll, previewId, cloneGens, undoDelete])
+  }, [addGenCard, addRefset, addVideoCard, addAudioCard, addWhiteboard, fitAll, previewId, audioEditId, cloneGens, undoDelete])
 
   // ---- image editing: save the exported image and the editable source together
-  const [markupFor, setMarkupFor] = useState<string | null>(null)
-  const markupNode = markupFor ? (nodes.find(n => n.id === markupFor && n.type === 'image') as ImageNodeType | undefined) : undefined
+  const [markupFor, setMarkupFor] = useState<{ id: string; base: string } | null>(null)
+  const markupRequest = useRef(0)
+  const markupNode = markupFor ? nodes.find((n): n is ImageNodeType => n.id === markupFor.id && n.type === 'image') : undefined
   const saveMarkup = useCallback((src: ImageNodeType, info: { id: string; w: number; h: number }, markup: Markup) => {
     const inPlace = !!src.data.markup
     const width = inPlace ? nodeBox(src).w : IMAGE_WIDTH
@@ -629,7 +754,8 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     const scale = Math.min(width / info.w, MAX_CARD_WIDTH / info.h)
     const resized = ratioChanged ? { width: Math.max(1, Math.round(info.w * scale)), height: Math.max(1, Math.round(info.h * scale)) } : undefined
     if (inPlace) {
-      setNodes(ns => ns.map(n => (n.id === src.id ? ({ ...n, ...resized, data: { ...n.data, assetId: info.id, w: info.w, h: info.h, markup, label: '已编辑' } } as CanvasNode) : n)))
+      const label = src.data.whiteboard ? '白板' : '已编辑'
+      setNodes(ns => ns.map(n => (n.id === src.id ? ({ ...n, ...resized, data: { ...n.data, assetId: info.id, w: info.w, h: info.h, markup, label } } as CanvasNode) : n)))
       setMarkupFor(null)
       return
     }
@@ -711,26 +837,35 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
   // ---- generation
   const generate = useCallback(async (genId: string) => {
     const node = nodesRef.current.find(n => n.id === genId) as GenNodeType | undefined
-    if (!node || !node.data.prompt.trim()) return
-    const { refs, prompt, dropped } = prepareRefs(node, nodesRef.current, edgesRef.current)
+    if (!node) return
     try {
       // what the card shows is what is sent: a model / size / quality this user may not use falls back to the first allowed one
       const m = modelsRef.current.find(x => x.key === node.data.model) ?? modelsRef.current.find(x => x.legacy === node.data.model) ?? modelsRef.current[0]
-      const size = m?.sizes.includes(node.data.size) ? node.data.size : (m?.sizes[0] ?? node.data.size)
+      const onlyRefs = m?.tool ? false : node.data.onlyRefs
+      const { refs, refMetas, prompt: preparedPrompt, dropped } = prepareRefs(node, nodesRef.current, edgesRef.current, onlyRefs ?? false)
+      const prompt = m?.tool === 'upsample' || m?.tool === 'segments' ? '' : preparedPrompt
+      if ((!m?.tool || m.tool === 'svg') && !prompt) return
+      const modelKey = m?.key ?? node.data.model
+      const size = m?.sizes.includes(node.data.size) ? node.data.size : (m?.sizes[0] ?? (m?.tool ? '' : node.data.size))
+      const ratio = m?.tool && !m.ratios.includes(node.data.ratio) ? (m.ratios[0] ?? '') : node.data.ratio
       const quality = pickQuality(m, size, node.data.quality)
       const ids = await api.createJobs({
-        board: boardId, node: genId, model: m?.key ?? node.data.model, ratio: node.data.ratio, size,
-        prompt, refs, count: node.data.count, quality,
+        board: boardId, node: genId, model: modelKey, ratio, size,
+        prompt, refs, count: m?.tool ? 1 : node.data.count, quality,
       })
-      const [rw, rh] = ratioSize(node.data.ratio)
-      const pw = resultWidth(SIZE_LONG[node.data.size] ?? 2752, 0)
+      const genSpec: ImageGenSpec = {
+        kind: 'image', model: modelKey, prompt, ratio, size, quality,
+        refs, refMetas, onlyRefs,
+      }
+      const [rw, rh] = ratioSize(ratio)
+      const pw = resultWidth(SIZE_LONG[size] ?? 2752, 0)
       const placeholders: ImageNodeType[] = []
-      ids.forEach((jobId, i) => {
+      ids.forEach((jobId) => {
         const spot = findFree([...nodesRef.current, ...placeholders], node.position.x + (node.width ?? GEN_WIDTH) + 110,
           node.position.y, pw, resultHeight(rw, rh, pw) + 40)
         placeholders.push({
           id: `img_${jobId}`, type: 'image', position: spot, width: pw, height: resultHeight(rw, rh, pw),
-          data: { assetId: '', w: rw, h: rh, prompt: node.data.prompt, pending: true, jobId, status: 'queued', progress: '' },
+          data: { assetId: '', w: rw, h: rh, prompt: node.data.prompt, genSpec, pending: true, jobId, status: 'queued', progress: '' },
         })
       })
       setNodes(ns => [
@@ -752,13 +887,17 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
   const generateVideo = useCallback(async (genId: string) => {
     const node = nodesRef.current.find(n => n.id === genId) as VGenNodeType | undefined
     if (!node) return
-    const { refs, prompt, dropped } = prepareRefs(node, nodesRef.current, edgesRef.current)
+    const { refs, refMetas, prompt, dropped } = prepareRefs(node, nodesRef.current, edgesRef.current)
     if (!prompt && !refs.length) return
     try {
       const ids = await api.createVideoJobs({
         board: boardId, node: genId, model: node.data.model, prompt, ratio: node.data.ratio, resolution: node.data.resolution,
         duration: node.data.duration, sound: node.data.sound, mode: node.data.mode, refs, count: node.data.count,
       })
+      const genSpec: VideoGenSpec = {
+        kind: 'video', model: node.data.model, prompt, ratio: node.data.ratio, resolution: node.data.resolution,
+        duration: node.data.duration, sound: node.data.sound, mode: node.data.mode, refs, refMetas, onlyRefs: node.data.onlyRefs,
+      }
       const [rw, rh] = videoRatio(node.data.ratio)
       const pw = VIDEO_WIDTH, ph = Math.round((pw * rh) / rw)
       const placeholders: VideoNodeType[] = []
@@ -766,7 +905,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
         const spot = findFree([...nodesRef.current, ...placeholders], node.position.x + (node.width ?? GEN_WIDTH) + 110, node.position.y, pw, ph + 40)
         placeholders.push({
           id: `vid_${jobId}`, type: 'video', position: spot, width: pw, height: ph,
-          data: { assetId: '', w: rw, h: rh, prompt: node.data.prompt, pending: true, jobId, status: 'queued', progress: '' },
+          data: { assetId: '', w: rw, h: rh, prompt: node.data.prompt, genSpec, pending: true, jobId, status: 'queued', progress: '' },
         })
       })
       setNodes(ns => [
@@ -799,7 +938,122 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
         next = next.map(n => {
           if (n.id !== vidId || n.type !== 'video') return n
           const d = n.data
-          if (info.status === 'done' && info.result_asset) return { ...n, data: { assetId: info.result_asset, w: d.w, h: d.h, prompt: d.prompt, label: info.label || undefined } } as CanvasNode
+          if (info.status === 'done' && info.result_asset) return { ...n, data: { assetId: info.result_asset, w: d.w, h: d.h, prompt: d.prompt, genSpec: d.genSpec, label: info.label || undefined } } as CanvasNode
+          return { ...n, data: { ...d, status: info.status, progress: info.progress, error: info.error } } as CanvasNode
+        })
+      }
+      next = next.map((n, i) => (i === idx ? ({ ...n, data: { ...n.data, jobs } } as CanvasNode) : n))
+    }
+    if (removed.size) next = next.filter(n => !removed.has(n.id))
+    setNodes(next)
+    if (removed.size) setEdges(es => es.filter(e => !removed.has(e.target)))
+  }, [setNodes, setEdges])
+
+  const generateAudio = useCallback(async (genId: string) => {
+    const node = nodesRef.current.find(n => n.id === genId) as AGenNodeType | undefined
+    if (!node) return
+    const text = node.data.text.trim()
+    if (!text) return
+    const model = node.data.model || FALLBACK_AUDIO_MODELS[0].key
+    const seed = typeof node.data.seed === 'number' ? node.data.seed : -1
+    const streamPreview = Boolean(node.data.streamPreview)
+    const count = Math.max(1, Math.min(4, node.data.count || 1))
+    const modelDef = FALLBACK_AUDIO_MODELS.find(m => m.key === model)
+    const options = { ...(modelDef?.defaults ?? {}), ...(node.data.modelOptions?.[model] ?? {}) }
+    try {
+      const ids = await api.createAudioJobs({
+        board: boardId,
+        node: genId,
+        model,
+        text,
+        voice_desc: node.data.voiceDesc.trim(),
+        count,
+        seed,
+        stream_preview: streamPreview,
+        options,
+      })
+      const genSpec: AudioGenSpec = {
+        kind: 'audio',
+        model,
+        text,
+        voiceDesc: node.data.voiceDesc.trim(),
+        seed,
+        streamPreview,
+        options,
+      }
+      const placeholders: AudioNodeType[] = []
+      ids.forEach(jobId => {
+        const spot = findFree([...nodesRef.current, ...placeholders], node.position.x + (node.width ?? AGEN_WIDTH) + 110, node.position.y, AUDIO_WIDTH, AUDIO_HEIGHT + 30)
+        placeholders.push({
+          id: `aud_${jobId}`,
+          type: 'audio',
+          position: spot,
+          width: AUDIO_WIDTH,
+          height: AUDIO_HEIGHT,
+          data: {
+            assetId: '',
+            text,
+            voiceDesc: node.data.voiceDesc.trim(),
+            genSpec,
+            streamPreview,
+            pending: true,
+            jobId,
+            status: 'queued',
+            progress: '',
+          },
+        })
+      })
+      setNodes(ns => [
+        ...ns.map(n => (n.id === genId ? ({
+          ...n,
+          data: {
+            ...n.data,
+            jobs: [...(n as AGenNodeType).data.jobs.filter(j => !FINAL.has(j.status)), ...ids.map<JobState>(id => ({ id, status: 'queued', progress: '' }))],
+            handled: [...(n as AGenNodeType).data.handled, ...ids],
+            notice: '',
+          },
+        } as CanvasNode) : n)),
+        ...placeholders,
+      ])
+      setEdges(es => [...es, ...placeholders.map(p => ({ ...edgeBase, id: `out_${p.data.jobId}`, source: genId, target: p.id, className: 'out' } as Edge))])
+    } catch (e) {
+      const keep = ((nodesRef.current.find(n => n.id === genId) as AGenNodeType | undefined)?.data.jobs ?? []).filter(j => !FINAL.has(j.status))
+      patchNode(genId, { jobs: [...keep, { id: uid('x'), status: 'failed', progress: '', error: (e as Error).message }] })
+    }
+  }, [boardId, patchNode, setNodes, setEdges])
+
+  const applyAudioUpdates = useCallback((updates: JobInfo[]) => {
+    let next = nodesRef.current
+    const removed = new Set<string>()
+    for (const info of updates) {
+      const idx = next.findIndex(n => n.id === info.node)
+      if (idx < 0) continue
+      const card = next[idx] as AGenNodeType
+      const jobs = card.data.jobs.map(j => (j.id === info.id ? { id: j.id, status: info.status, progress: info.progress, error: info.error } : j))
+      const audId = `aud_${info.id}`
+      if (info.status === 'cancelled') removed.add(audId)
+      else {
+        next = next.map(n => {
+          if (n.id !== audId || n.type !== 'audio') return n
+          const d = n.data
+          if (info.status === 'done' && info.result_asset) {
+            const am = info.audio_meta
+            const nextSpec = d.genSpec ? { ...d.genSpec, usedSeed: am?.seed } : undefined
+            return {
+              ...n,
+              data: {
+                assetId: info.result_asset,
+                duration: am?.duration,
+                sampleRate: am?.sample_rate,
+                channels: am?.channels,
+                seed: am?.seed,
+                text: d.text,
+                voiceDesc: d.voiceDesc,
+                label: info.label || am?.model_name || undefined,
+                genSpec: nextSpec,
+              },
+            } as CanvasNode
+          }
           return { ...n, data: { ...d, status: info.status, progress: info.progress, error: info.error } } as CanvasNode
         })
       }
@@ -819,9 +1073,11 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
       const width = src.width ?? IMAGE_WIDTH
       const height = Math.round((width * src.data.h) / src.data.w)
       const spot = findFree(nodesRef.current, src.position.x + width + 110, src.position.y, width, height + 40)
+      const originSpec = src.data.genSpec?.kind === 'image' ? src.data.genSpec : undefined
+      const genSpec: UpscaleSpec = { kind: 'upscale', asset: src.data.assetId, size, originSpec }
       const ph: ImageNodeType = {
         id: `img_${jobId}`, type: 'image', position: spot, width, height,
-        data: { assetId: '', w: src.data.w, h: src.data.h, prompt: src.data.prompt, pending: true, upscale: true, jobId, status: 'queued', progress: '放大排队中…' },
+        data: { assetId: '', w: src.data.w, h: src.data.h, prompt: src.data.prompt, genSpec, pending: true, upscale: true, upscaleSize: size, jobId, status: 'queued', progress: '放大排队中…' },
       }
       setNodes(ns => [...ns, ph])
       setEdges(es => [...es, { ...edgeBase, id: `out_${jobId}`, source: src.id, target: ph.id, className: 'out' } as Edge])
@@ -830,28 +1086,303 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     }
   }, [boardId, setNodes, setEdges, showToast])
 
-  /** Progress of enlarge jobs, which belong to a placeholder image instead of a generation card. */
+  /** Progress of standalone / orphan pending placeholders (enlarge jobs, or retried cards whose source card was deleted). */
   const applyUpscaleUpdates = useCallback((updates: JobInfo[]) => {
-    const gone = new Set(updates.filter(u => u.status === 'cancelled').map(u => `img_${u.id}`))
+    const gone = new Set(updates.filter(u => u.status === 'cancelled').flatMap(u => [`img_${u.id}`, `vid_${u.id}`, `aud_${u.id}`]))
     setNodes(ns => ns.map(n => {
-      const info = updates.find(u => `img_${u.id}` === n.id)
-      if (!info || n.type !== 'image' || gone.has(n.id)) return n
+      const info = updates.find(u => `img_${u.id}` === n.id || `vid_${u.id}` === n.id || `aud_${u.id}` === n.id)
+      if (!info || gone.has(n.id)) return n
+      if (n.type === 'audio') {
+        const d = (n as AudioNodeType).data
+        if (info.status === 'done' && info.result_asset) {
+          const am = info.audio_meta
+          const nextSpec = d.genSpec ? { ...d.genSpec, usedSeed: am?.seed } : undefined
+          return {
+            ...n,
+            data: {
+              assetId: info.result_asset,
+              duration: am?.duration,
+              sampleRate: am?.sample_rate,
+              channels: am?.channels,
+              seed: am?.seed,
+              text: d.text,
+              voiceDesc: d.voiceDesc,
+              label: info.label || am?.model_name || undefined,
+              genSpec: nextSpec,
+            },
+          } as CanvasNode
+        }
+        return { ...n, data: { ...d, status: info.status, progress: info.progress, error: info.error } } as CanvasNode
+      }
+      if (n.type === 'video') {
+        const d = (n as VideoNodeType).data
+        if (info.status === 'done' && info.result_asset) {
+          return { ...n, data: { assetId: info.result_asset, w: d.w, h: d.h, prompt: d.prompt, genSpec: d.genSpec, label: info.label || undefined } } as CanvasNode
+        }
+        return { ...n, data: { ...d, status: info.status, progress: info.progress, error: info.error } } as CanvasNode
+      }
+      if (n.type !== 'image') return n
       const d = (n as ImageNodeType).data
-      if (info.status === 'done' && info.result_asset) {
+      if (info.status === 'done' && (info.result_asset || info.result_files?.length)) {
         const w = info.result_w || d.w, h = info.result_h || d.h
-        // the card grows with the pixels: the same on-screen scale as the picture it came from
-        const width = Math.min(MAX_CARD_WIDTH, Math.round((n.width ?? IMAGE_WIDTH) * (Math.max(w, h) / Math.max(d.w, d.h))))
-        return { ...n, width, height: Math.round((width * h) / w), data: { assetId: info.result_asset, w, h, prompt: d.prompt, label: info.label || undefined } } as CanvasNode
+        const width = d.upscale
+          ? Math.min(MAX_CARD_WIDTH, Math.round((n.width ?? IMAGE_WIDTH) * (Math.max(w, h) / Math.max(d.w, d.h))))
+          : Math.max(n.width ?? RESULT_WIDTH, resultWidth(w, h))
+        const keepSpec = d.genSpec?.kind === 'upscale' ? d.genSpec.originSpec : d.genSpec
+        return { ...n, width, height: Math.round((width * h) / w), data: { assetId: info.result_asset ?? '', resultFiles: info.result_files, w, h, prompt: d.prompt, genSpec: keepSpec, label: info.label || undefined } } as CanvasNode
       }
       return { ...n, data: { ...d, status: info.status, progress: info.progress, error: info.error } } as CanvasNode
     }).filter(n => !gone.has(n.id)))
     if (gone.size) setEdges(es => es.filter(e => !gone.has(e.target)))
+    if (updates.some(u => u.status === 'done')) window.dispatchEvent(new Event('fc-usage'))
   }, [setNodes, setEdges])
 
+  const retryNode = useCallback(async (nodeId: string) => {
+    const failedNode = nodesRef.current.find(n => n.id === nodeId)
+    if (!failedNode || (failedNode.type !== 'image' && failedNode.type !== 'video' && failedNode.type !== 'audio') || !failedNode.data.pending) return
+    const spec = failedNode.data.genSpec
+    if (!spec) {
+      showToast('该失败卡片缺少提交记录，无法直接重试')
+      return
+    }
+    const inEdge = edgesRef.current.find(e => e.target === nodeId)
+    const oldJobId = failedNode.data.jobId
+    const rewire = (newId: string, newJobId: string) => {
+      setEdges(es => es.map(e => {
+        if (e.target === nodeId) return { ...e, id: `out_${newJobId}`, target: newId }
+        if (e.source === nodeId) return { ...e, source: newId }
+        return e
+      }))
+    }
+    try {
+      if (spec.kind === 'upscale') {
+        const { jobs: [jobId] } = await api.upscale(spec.asset, boardId, spec.size)
+        const newId = `img_${jobId}`
+        setNodes(ns => ns.map(n => (n.id === nodeId ? ({
+          ...n, id: newId,
+          data: { ...(n as ImageNodeType).data, jobId, status: 'queued', progress: '放大排队中…', error: null },
+        } as CanvasNode) : n)))
+        rewire(newId, jobId)
+        return
+      }
+      if (spec.kind === 'image') {
+        const parentGen = inEdge ? nodesRef.current.find(n => n.id === inEdge.source && n.type === 'gen') : undefined
+        const [jobId] = await api.createJobs({
+          board: boardId, node: parentGen?.id ?? null, model: spec.model, ratio: spec.ratio, size: spec.size,
+          prompt: spec.prompt, refs: spec.refs, count: 1, quality: spec.quality,
+        })
+        const newId = `img_${jobId}`
+        setNodes(ns => ns.map(n => {
+          if (n.id === nodeId) {
+            return { ...n, id: newId, data: { ...(n as ImageNodeType).data, jobId, status: 'queued', progress: '', error: null } } as CanvasNode
+          }
+          if (parentGen && n.id === parentGen.id) {
+            const g = n as GenNodeType
+            return { ...n, data: {
+              ...g.data,
+              jobs: [...g.data.jobs.filter((j: JobState) => j.id !== oldJobId && !FINAL.has(j.status)), { id: jobId, status: 'queued', progress: '' }],
+              handled: [...g.data.handled, jobId],
+            } } as CanvasNode
+          }
+          return n
+        }))
+        rewire(newId, jobId)
+        return
+      }
+      if (spec.kind === 'audio') {
+        const parentAGen = inEdge ? nodesRef.current.find(n => n.id === inEdge.source && n.type === 'agen') : undefined
+        const [jobId] = await api.createAudioJobs({
+          board: boardId,
+          node: parentAGen?.id ?? null,
+          model: spec.model,
+          text: spec.text,
+          voice_desc: spec.voiceDesc,
+          count: 1,
+          seed: spec.seed,
+          stream_preview: spec.streamPreview,
+          options: spec.options,
+        })
+        const newId = `aud_${jobId}`
+        setNodes(ns => ns.map(n => {
+          if (n.id === nodeId) {
+            return { ...n, id: newId, data: { ...(n as AudioNodeType).data, jobId, status: 'queued', progress: '', error: null } } as CanvasNode
+          }
+          if (parentAGen && n.id === parentAGen.id) {
+            const g = n as AGenNodeType
+            return { ...n, data: {
+              ...g.data,
+              jobs: [...g.data.jobs.filter((j: JobState) => j.id !== oldJobId && !FINAL.has(j.status)), { id: jobId, status: 'queued', progress: '' }],
+              handled: [...g.data.handled, jobId],
+            } } as CanvasNode
+          }
+          return n
+        }))
+        rewire(newId, jobId)
+        return
+      }
+      const parentVGen = inEdge ? nodesRef.current.find(n => n.id === inEdge.source && n.type === 'vgen') : undefined
+      const [jobId] = await api.createVideoJobs({
+        board: boardId, node: parentVGen?.id ?? null, model: spec.model, prompt: spec.prompt, ratio: spec.ratio, resolution: spec.resolution,
+        duration: spec.duration, sound: spec.sound, mode: spec.mode, refs: spec.refs, count: 1,
+      })
+      const newId = `vid_${jobId}`
+      setNodes(ns => ns.map(n => {
+        if (n.id === nodeId) {
+          return { ...n, id: newId, data: { ...(n as VideoNodeType).data, jobId, status: 'queued', progress: '', error: null } } as CanvasNode
+        }
+        if (parentVGen && n.id === parentVGen.id) {
+          const g = n as VGenNodeType
+          return { ...n, data: {
+            ...g.data,
+            jobs: [...g.data.jobs.filter((j: JobState) => j.id !== oldJobId && !FINAL.has(j.status)), { id: jobId, status: 'queued', progress: '' }],
+            handled: [...g.data.handled, jobId],
+          } } as CanvasNode
+        }
+        return n
+      }))
+      rewire(newId, jobId)
+    } catch (e) {
+      const msg = (e as Error).message
+      patchNode(nodeId, { status: 'failed', error: msg })
+      showToast(`重试失败：${msg}`)
+    }
+  }, [boardId, patchNode, setNodes, setEdges, showToast])
+
+  /** Extract a reusable generation spec from a finished result card (own snapshot first, falling back to wired source card for legacy boards). */
+  const resolveRecreateSpec = useCallback((node: CanvasNode): ImageGenSpec | VideoGenSpec | AudioGenSpec | null => {
+    if (node.type === 'audio') {
+      if (node.data.pending || !node.data.assetId) return null
+      if (node.data.genSpec?.kind === 'audio') return node.data.genSpec
+      return null
+    }
+    if (node.type === 'image') {
+      if (node.data.pending || !node.data.assetId) return null
+      if (node.data.genSpec?.kind === 'image') return node.data.genSpec
+      if (node.data.genSpec?.kind === 'upscale' && node.data.genSpec.originSpec) return node.data.genSpec.originSpec
+      const inEdge = edgesRef.current.find(e => e.target === node.id)
+      const src = inEdge ? nodesRef.current.find(n => n.id === inEdge.source) : undefined
+      if (src?.type === 'gen') {
+        const { refs, refMetas, prompt } = prepareRefs(src, nodesRef.current, edgesRef.current)
+        const m = modelsRef.current.find(x => x.key === src.data.model) ?? modelsRef.current.find(x => x.legacy === src.data.model) ?? modelsRef.current[0]
+        const size = m?.sizes.includes(src.data.size) ? src.data.size : (m?.sizes[0] ?? src.data.size)
+        return { kind: 'image', model: m?.key ?? src.data.model, prompt, ratio: src.data.ratio, size, quality: pickQuality(m, size, src.data.quality), refs, refMetas, onlyRefs: src.data.onlyRefs }
+      }
+      return null
+    }
+    if (node.type === 'video') {
+      if (node.data.pending || !node.data.assetId) return null
+      if (node.data.genSpec?.kind === 'video') return node.data.genSpec
+      const inEdge = edgesRef.current.find(e => e.target === node.id)
+      const src = inEdge ? nodesRef.current.find(n => n.id === inEdge.source) : undefined
+      if (src?.type === 'vgen') {
+        const { refs, refMetas, prompt } = prepareRefs(src, nodesRef.current, edgesRef.current)
+        return { kind: 'video', model: src.data.model, prompt, ratio: src.data.ratio, resolution: src.data.resolution, duration: src.data.duration, sound: src.data.sound, mode: src.data.mode, refs, refMetas, onlyRefs: src.data.onlyRefs }
+      }
+      return null
+    }
+    return null
+  }, [])
+
+  /** Create a new generation card (plus its reference image cards wired in order) near a finished result card. */
+  const recreateFrom = useCallback((nodeId: string) => {
+    const target = nodesRef.current.find(n => n.id === nodeId)
+    if (!target) return
+    const spec = resolveRecreateSpec(target)
+    if (!spec) {
+      showToast('该卡片没有可复用的生成信息')
+      return
+    }
+    if (spec.kind === 'audio') {
+      const box = nodeBox(target)
+      const spot = findFree(nodesRef.current, target.position.x, target.position.y + box.h + 80, AGEN_WIDTH, AGEN_HEIGHT)
+      const agenNode: AGenNodeType = {
+        id: uid('a'),
+        type: 'agen',
+        position: spot,
+        width: AGEN_WIDTH,
+        height: AGEN_HEIGHT,
+        selected: true,
+        data: {
+          text: spec.text,
+          voiceDesc: spec.voiceDesc,
+          model: spec.model,
+          seed: spec.seed,
+          streamPreview: spec.streamPreview,
+          count: 1,
+          modelOptions: { [spec.model]: { ...spec.options } },
+          jobs: [],
+          handled: [],
+        },
+      }
+      setNodes(ns => [...ns.map(n => (n.selected ? { ...n, selected: false } : n)), agenNode] as CanvasNode[])
+      return
+    }
+    const refItems = spec.refs.map((assetId, idx) => {
+      const meta = spec.refMetas?.[idx]
+      return { assetId, w: meta?.w || 1024, h: meta?.h || 1024, name: meta?.name }
+    })
+    const refGap = 24
+    const refColGap = 110
+    const refHeights = refItems.map(r => imgHeight(r.w, r.h))
+    const refsTotalH = refHeights.length ? refHeights.reduce((a, b) => a + b, 0) + refGap * (refHeights.length - 1) : 0
+    const groupW = refItems.length ? IMAGE_WIDTH + refColGap + GEN_WIDTH : GEN_WIDTH
+    const groupH = Math.max(GEN_EST_HEIGHT, refsTotalH)
+    const box = nodeBox(target)
+    const spot = findFree(nodesRef.current, target.position.x, target.position.y + box.h + 80, groupW, groupH)
+
+    const refNodes: ImageNodeType[] = []
+    let curY = spot.y + Math.max(0, Math.round((groupH - refsTotalH) / 2))
+    refItems.forEach((r, idx) => {
+      const h = refHeights[idx]
+      refNodes.push({
+        id: uid('i'), type: 'image', position: { x: spot.x, y: curY }, width: IMAGE_WIDTH, height: h,
+        data: { assetId: r.assetId, w: r.w, h: r.h, prompt: r.name },
+      })
+      curY += h + refGap
+    })
+    const genX = refItems.length ? spot.x + IMAGE_WIDTH + refColGap : spot.x
+    const genY = spot.y + Math.max(0, Math.round((groupH - GEN_HEIGHT) / 2))
+    const refIds = refNodes.length ? refNodes.map(r => `n:${r.id}`) : undefined
+
+    const genNode: GenNodeType | VGenNodeType = spec.kind === 'image'
+      ? {
+          id: uid('g'), type: 'gen', position: { x: genX, y: genY }, width: GEN_WIDTH, height: GEN_HEIGHT, selected: true,
+          data: {
+            prompt: spec.prompt, model: spec.model, ratio: spec.ratio, size: spec.size, quality: spec.quality,
+            count: 1, jobs: [], handled: [], refIds, onlyRefs: spec.onlyRefs,
+          },
+        }
+      : {
+          id: uid('v'), type: 'vgen', position: { x: genX, y: genY }, width: GEN_WIDTH, height: GEN_HEIGHT, selected: true,
+          data: {
+            prompt: spec.prompt, model: spec.model, ratio: spec.ratio, resolution: spec.resolution,
+            duration: spec.duration, sound: spec.sound, mode: spec.mode,
+            count: 1, jobs: [], handled: [], refIds, onlyRefs: spec.onlyRefs,
+          },
+        }
+    setNodes(ns => [
+      ...ns.map(n => (n.selected ? { ...n, selected: false } : n)),
+      ...refNodes,
+      genNode,
+    ] as CanvasNode[])
+    if (refNodes.length) {
+      setEdges(es => [...es, ...refNodes.map(r => ({ ...edgeBase, id: uid('e'), source: r.id, target: genNode.id } as Edge))])
+    }
+  }, [resolveRecreateSpec, setNodes, setEdges, showToast])
+
   const cancelJobs = useCallback((genId: string) => {
-    const node = nodesRef.current.find(n => n.id === genId) as GenNodeType | VGenNodeType | undefined
+    const node = nodesRef.current.find(n => n.id === genId) as GenNodeType | VGenNodeType | AGenNodeType | undefined
     node?.data.jobs.filter(j => !FINAL.has(j.status)).forEach(j => { api.cancelJob(j.id).catch(() => {}) })
   }, [])
+
+  const cancelNode = useCallback((nodeId: string) => {
+    const node = nodesRef.current.find(n => n.id === nodeId)
+    if (!node || (node.type !== 'image' && node.type !== 'video' && node.type !== 'audio')) return
+    const jobId = node.data.jobId || nodeId.replace(/^(img|vid|aud)_/, '')
+    if (!jobId) return
+    patchNode(nodeId, { progress: '取消中…' })
+    api.cancelJob(jobId).catch(() => {})
+  }, [patchNode])
 
   const applyJobUpdates = useCallback((updates: JobInfo[]) => {
     // Computed from the latest snapshot (not inside a state updater) so edge creation stays idempotent.
@@ -874,16 +1405,16 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
           next = next.map(n => {
             if (n.id !== imgId) return n
             const d = (n as ImageNodeType).data
-            if (info.status === 'done' && info.result_asset) {
+            if (info.status === 'done' && (info.result_asset || info.result_files?.length)) {
               const w = info.result_w || 1024, h = info.result_h || 1024
               const width = Math.max(n.width ?? RESULT_WIDTH, resultWidth(w, h))
-              return { ...n, width, height: Math.round((width * h) / w), data: { assetId: info.result_asset, w, h, prompt: d.prompt } } as CanvasNode
+              return { ...n, width, height: Math.round((width * h) / w), data: { assetId: info.result_asset ?? '', resultFiles: info.result_files, w, h, prompt: d.prompt, genSpec: d.genSpec, label: info.label || undefined } } as CanvasNode
             }
             return { ...n, data: { ...d, status: info.status, progress: info.progress, error: info.error } } as CanvasNode
           })
         }
       }
-      if (info.status === 'done' && info.result_asset && !handled.includes(info.id)) {
+      if (info.status === 'done' && (info.result_asset || info.result_files?.length) && !handled.includes(info.id)) {
         handled = [...handled, info.id]
         if (![...next, ...added].some(n => n.id === imgId)) {
           const w = info.result_w || 1024, h = info.result_h || 1024
@@ -892,7 +1423,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
             gen.position.y, resultWidth(w, h), resultHeight(w, h, resultWidth(w, h)) + 40)
           added.push({
             id: imgId, type: 'image', position: spot, width: resultWidth(w, h), height: resultHeight(w, h, resultWidth(w, h)),
-            data: { assetId: info.result_asset, w, h, prompt: gen.data.prompt },
+            data: { assetId: info.result_asset ?? '', resultFiles: info.result_files, w, h, prompt: gen.data.prompt },
           } as ImageNodeType)
           addedEdges.push({ ...edgeBase, id: `out_${info.id}`, source: gen.id, target: imgId, className: 'out' } as Edge)
         }
@@ -914,15 +1445,16 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     let timer: ReturnType<typeof setTimeout> | undefined
     let failures = 0
     const missing = new Map<string, number>()
-    const cardJobs = () => nodesRef.current.flatMap(n => (n.type === 'gen' || n.type === 'vgen' ? (n as GenNodeType).data.jobs.map(j => ({ ...j, node: n.id })) : []))
+    const cardJobs = () => nodesRef.current.flatMap(n => (n.type === 'gen' || n.type === 'vgen' || n.type === 'agen' ? (n as GenNodeType).data.jobs.map(j => ({ ...j, node: n.id })) : []))
     const tick = async () => {
       let delay = document.hidden ? 5000 : 1500
       try {
+        const activeCardIds = new Set(cardJobs().filter(j => !FINAL.has(j.status)).map(j => j.id))
         const upIds = nodesRef.current.flatMap(n => {
-          const d = n.type === 'image' ? (n as ImageNodeType).data : null
-          return d && d.pending && d.upscale && d.jobId && !FINAL.has(d.status ?? '') ? [d.jobId] : []
+          const d = (n.type === 'image' || n.type === 'video' || n.type === 'audio') ? n.data : null
+          return d && d.pending && d.jobId && !FINAL.has(d.status ?? '') && !activeCardIds.has(d.jobId) ? [d.jobId] : []
         })
-        const wanted = [...cardJobs().filter(j => !FINAL.has(j.status)).map(j => j.id), ...upIds]
+        const wanted = [...activeCardIds, ...upIds]
         if (wanted.length) {
           const all: JobInfo[] = []
           for (let i = 0; i < wanted.length; i += 64) all.push(...await api.jobs(wanted.slice(i, i + 64)))
@@ -948,10 +1480,13 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
             return cur && (cur.status !== u.status || cur.progress !== u.progress || u.status === 'done')
           })
           const videoCards = new Set(nodesRef.current.filter(n => n.type === 'vgen').map(n => n.id))
+          const audioCards = new Set(nodesRef.current.filter(n => n.type === 'agen').map(n => n.id))
           const videoChanged = changed.filter(u => u.node && videoCards.has(u.node))
-          const imageChanged = changed.filter(u => !(u.node && videoCards.has(u.node)))
+          const audioChanged = changed.filter(u => u.node && audioCards.has(u.node))
+          const imageChanged = changed.filter(u => !(u.node && (videoCards.has(u.node) || audioCards.has(u.node))))
           if (imageChanged.length) applyJobUpdates(imageChanged)
           if (videoChanged.length) applyVideoUpdates(videoChanged)
+          if (audioChanged.length) applyAudioUpdates(audioChanged)
         }
       } catch {
         failures++   // transient network error (or the server restarting): back off a little, then try again
@@ -961,13 +1496,14 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     }
     timer = setTimeout(tick, 1500)
     return () => { stopped = true; if (timer) clearTimeout(timer) }
-  }, [loaded, applyJobUpdates, applyUpscaleUpdates, applyVideoUpdates])
+  }, [loaded, applyJobUpdates, applyUpscaleUpdates, applyVideoUpdates, applyAudioUpdates])
 
   // ---- canvas wiring
   const isValidConnection = useCallback((c: Connection | Edge) => {
     const s = nodesRef.current.find(n => n.id === c.source)
     const t = nodesRef.current.find(n => n.id === c.target)
     if ((s?.type !== 'image' && s?.type !== 'refset') || (t?.type !== 'gen' && t?.type !== 'vgen')) return false
+    if (s.type === 'image' && s.data.resultFiles?.length && !s.data.assetId) return false
     return !edgesRef.current.some(e => e.source === c.source && e.target === c.target)
   }, [])
   const onConnect = useCallback((c: Connection) => setEdges(es => addEdge({ ...edgeBase, ...c }, es)), [setEdges])
@@ -1126,12 +1662,266 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
   }, [])
   const generateOnce = useMemo(() => once(generate), [once, generate])
   const generateVideoOnce = useMemo(() => once(generateVideo), [once, generateVideo])
+  const generateAudioOnce = useMemo(() => once(generateAudio), [once, generateAudio])
+  const retryOnce = useMemo(() => once(retryNode), [once, retryNode])
+
+  const editAudio = useCallback((id: string) => {
+    const node = nodesRef.current.find(n => n.id === id && n.type === 'audio') as AudioNodeType | undefined
+    if (!node || node.data.pending || !node.data.assetId) return
+    setAudioEditId(id)
+  }, [])
+
+  const audioEditNode = audioEditId ? nodes.find((n): n is AudioNodeType => n.id === audioEditId && n.type === 'audio') : undefined
+  const saveAudioEdit = useCallback((src: AudioNodeType, result: AudioEditorSaveResult, edit: AudioEditData, saveAsNew: boolean) => {
+    const label = src.data.label?.replace(/\s*·\s*已编辑$/, '') || '已编辑音频'
+    if (!saveAsNew) {
+      setNodes(ns => ns.map(n => (n.id === src.id ? ({
+        ...n,
+        data: {
+          ...n.data,
+          assetId: result.id,
+          duration: result.duration,
+          sampleRate: result.sampleRate,
+          channels: result.channels,
+          audioEdit: edit,
+          label,
+        },
+      } as CanvasNode) : n)))
+      setAudioEditId(null)
+      showToast('已更新音频卡片')
+      return
+    }
+    const spot = findFree(nodesRef.current, src.position.x + nodeBox(src).w + 80, src.position.y, AUDIO_WIDTH, AUDIO_HEIGHT + 30)
+    const nextNode: AudioNodeType = {
+      id: uid('aud_'),
+      type: 'audio',
+      position: spot,
+      width: AUDIO_WIDTH,
+      height: AUDIO_HEIGHT,
+      selected: true,
+      data: {
+        assetId: result.id,
+        fileName: src.data.fileName,
+        duration: result.duration,
+        sampleRate: result.sampleRate,
+        channels: result.channels,
+        seed: src.data.seed,
+        text: src.data.text,
+        voiceDesc: src.data.voiceDesc,
+        label,
+        genSpec: src.data.genSpec,
+        audioEdit: edit,
+      },
+    }
+    setNodes(ns => [...ns.map(n => (n.selected ? { ...n, selected: false } : n)), nextNode] as CanvasNode[])
+    setEdges(es => [...es, { ...edgeBase, id: uid('e'), source: src.id, target: nextNode.id, className: 'out' } as Edge])
+    setAudioEditId(null)
+    showToast('已保存为新音频卡片')
+  }, [setNodes, setEdges, showToast])
+
+  const editImage = useCallback(async (id: string) => {
+    const node = nodesRef.current.find(n => n.id === id && n.type === 'image') as ImageNodeType | undefined
+    if (!node || node.data.pending || !node.data.assetId) return
+    const request = ++markupRequest.current
+    if (node.data.compose) {
+      openComposeEdit(node)
+      return
+    }
+    const layers = node.data.markup ? [] : flowResultLayers(node.data)
+    try {
+      const base = layers.length ? await snapshotFlowLayers(node.data, layers) : node.data.assetId
+      if (markupRequest.current === request) setMarkupFor({ id, base })
+    } catch (error) {
+      if (markupRequest.current === request) showToast(`打开编辑失败：${(error as Error).message}`)
+    }
+  }, [openComposeEdit, showToast])
 
   const actions = useMemo<CanvasActions>(() => ({
-    submitting, models, maxCount, patchNode, editSlots, dissolve, generate: generateOnce, generateVideo: generateVideoOnce, cancelJobs, duplicate, continueFrom, preview: setPreviewId, refCount, refsOf,
-  }), [submitting, models, maxCount, patchNode, editSlots, dissolve, generateOnce, generateVideoOnce, cancelJobs, duplicate, continueFrom, refCount, refsOf])
+    submitting, models, maxCount, patchNode, editSlots, dissolve, generate: generateOnce, generateVideo: generateVideoOnce, generateAudio: generateAudioOnce, retryNode: retryOnce, cancelNode, recreateFrom, cancelJobs, duplicate, continueFrom, editImage, editAudio, preview: setPreviewId, refCount, refsOf,
+  }), [submitting, models, maxCount, patchNode, editSlots, dissolve, generateOnce, generateVideoOnce, generateAudioOnce, retryOnce, cancelNode, recreateFrom, cancelJobs, duplicate, continueFrom, editImage, editAudio, refCount, refsOf])
 
-  const selectedImages = nodes.filter(n => n.selected && n.type === 'image' && !(n as ImageNodeType).data.pending)
+  const wasRightDrag = (e: { clientX: number; clientY: number }) => {
+    const d = rightDown.current
+    rightDown.current = null
+    return !!d && Math.hypot(e.clientX - d.x, e.clientY - d.y) > 5
+  }
+
+  const onNodeContextMenu = useCallback((e: React.MouseEvent, node: CanvasNode) => {
+    const target = e.target as HTMLElement | null
+    if (target?.closest('input, textarea, [contenteditable="true"]')) return
+    e.preventDefault()
+    e.stopPropagation()
+    if (wasRightDrag(e)) return
+    setDropMenu(null)
+    if (!node.selected) {
+      setNodes(ns => ns.map(n => (n.selected === (n.id === node.id) ? n : { ...n, selected: n.id === node.id })))
+    }
+    setCtxMenu({ kind: 'node', x: e.clientX, y: e.clientY, nodeId: node.id })
+  }, [setNodes])
+
+  const onSelectionContextMenu = useCallback((e: React.MouseEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    if (wasRightDrag(e)) return
+    setDropMenu(null)
+    setCtxMenu({ kind: 'selection', x: e.clientX, y: e.clientY })
+  }, [])
+
+  // ReactFlow skips onPaneContextMenu when panOnDrag includes button 2 (right-drag pan),
+  // so handle blank-canvas right-click here after filtering out drags and UI overlays.
+  const onBoardContextMenu = useCallback((e: React.MouseEvent) => {
+    const target = e.target as HTMLElement | null
+    if (!target) return
+    if (!target.closest('.react-flow, .empty')) return
+    if (target.closest('.react-flow__node, .react-flow__nodesselection, .react-flow__panel, .react-flow__controls, .react-flow__minimap, .selbar, .ctx-menu, .drop-menu, input, textarea, [contenteditable="true"]')) return
+    e.preventDefault()
+    if (wasRightDrag(e)) return
+    setDropMenu(null)
+    setCtxMenu({ kind: 'pane', x: e.clientX, y: e.clientY, flowPos: rf.screenToFlowPosition({ x: e.clientX, y: e.clientY }) })
+  }, [rf])
+
+  const ctxMenuView = useMemo((): { x: number; y: number; title?: string; items: ContextMenuItem[] } | null => {
+    if (!ctxMenu) return null
+    if (ctxMenu.kind === 'pane') {
+      const at = ctxMenu.flowPos
+      return {
+        x: ctxMenu.x,
+        y: ctxMenu.y,
+        title: '新建卡片',
+        items: [
+          { label: '新建白板', icon: <WhiteboardIcon />, shortcut: 'W', onClick: () => { void addWhiteboard(at) } },
+          { label: '图片生成卡片', icon: <BananaIcon />, shortcut: 'A', disabled: !models.length, onClick: () => addGenCard(at) },
+          { label: '视频生成卡片', icon: <VideoIcon />, shortcut: 'V', onClick: () => addVideoCard(at) },
+          { label: '音频生成卡片', icon: <AudioIcon />, shortcut: 'S', onClick: () => addAudioCard(at) },
+          { label: '集合卡片', icon: <CollectionIcon />, shortcut: 'R', onClick: () => { addRefset([], at) } },
+          { sep: true },
+          { label: '上传图片', icon: <ImageIcon />, shortcut: 'U', onClick: () => { uploadAtRef.current = at; fileInput.current?.click() } },
+        ],
+      }
+    }
+    const selectedAll = nodes.filter(n => n.selected)
+    const clicked = ctxMenu.kind === 'node' ? nodes.find(n => n.id === ctxMenu.nodeId) : undefined
+    const active = ctxMenu.kind === 'selection'
+      ? selectedAll
+      : (clicked?.selected && selectedAll.length > 1 ? selectedAll : clicked ? [clicked] : [])
+    if (!active.length) return null
+
+    if (active.length > 1) {
+      const imgs = active.filter((n): n is ImageNodeType => n.type === 'image' && !n.data.pending && !!n.data.assetId)
+      const items: ContextMenuItem[] = []
+      if (imgs.length >= 1) {
+        items.push({ label: '作为参考', icon: <BananaIcon />, onClick: () => continueFrom(imgs.map(n => n.id)) })
+      }
+      if (imgs.length >= 2) {
+        items.push(
+          { label: '合并为集合', icon: <CollectionIcon />, onClick: () => mergeIntoRefset(imgs.map(n => n.id)) },
+          { label: '图片合成', icon: <LayersIcon />, onClick: () => openCompose(imgs.map(n => n.id)) },
+        )
+      }
+      if (items.length) items.push({ sep: true })
+      items.push({
+        label: `删除所选 (${active.length})`,
+        icon: <TrashIcon />,
+        danger: true,
+        shortcut: 'Del',
+        onClick: () => { void rf.deleteElements({ nodes: active.map(n => ({ id: n.id })) }) },
+      })
+      return { x: ctxMenu.x, y: ctxMenu.y, title: `已选 ${active.length} 张卡片`, items }
+    }
+
+    const node = active[0]
+    const delItem: ContextMenuItem = {
+      label: '删除',
+      icon: <TrashIcon />,
+      danger: true,
+      shortcut: 'Del',
+      onClick: () => { void rf.deleteElements({ nodes: [{ id: node.id }] }) },
+    }
+    if (node.type === 'image') {
+      if (node.data.pending || !node.data.assetId) {
+        return { x: ctxMenu.x, y: ctxMenu.y, items: [delItem] }
+      }
+      const d = node.data
+      const canRecreate = !!resolveRecreateSpec(node)
+      return {
+        x: ctxMenu.x,
+        y: ctxMenu.y,
+        items: [
+          {
+            label: d.whiteboard ? '编辑白板' : '编辑',
+            icon: d.compose ? <LayersIcon /> : <MarkIcon />,
+            onClick: () => editImage(node.id),
+          },
+          { label: '下载', icon: <DownloadIcon />, href: downloadUrl(d.assetId) },
+          { label: '作为参考', icon: <BananaIcon />, onClick: () => continueFrom([node.id]) },
+          ...(canRecreate ? [{ label: '生成同款', icon: <SparkleIcon />, onClick: () => recreateFrom(node.id) }] : []),
+          {
+            label: '复制图片',
+            icon: <CopyIcon />,
+            shortcut: 'Ctrl+C',
+            onClick: () => {
+              rememberCopied([{ id: d.assetId, w: d.w, h: d.h }])
+              copyAssetImage(d.assetId)
+                .then(() => showToast('已复制图片'))
+                .catch(() => showToast('已复制图片，可粘贴回画板'))
+            },
+          },
+          { sep: true },
+          delItem,
+        ],
+      }
+    }
+    if (node.type === 'video') {
+      const items: ContextMenuItem[] = []
+      if (!node.data.pending && node.data.assetId) {
+        if (resolveRecreateSpec(node)) {
+          items.push({ label: '生成同款', icon: <SparkleIcon />, onClick: () => recreateFrom(node.id) })
+        }
+        items.push({ label: '下载', icon: <DownloadIcon />, href: downloadUrl(node.data.assetId) }, { sep: true })
+      }
+      items.push(delItem)
+      return { x: ctxMenu.x, y: ctxMenu.y, items }
+    }
+    if (node.type === 'audio') {
+      const items: ContextMenuItem[] = []
+      if (!node.data.pending && node.data.assetId) {
+        items.push({ label: node.data.audioEdit ? '再次编辑' : '编辑音频', icon: <WaveIcon />, onClick: () => editAudio(node.id) })
+        if (resolveRecreateSpec(node)) {
+          items.push({ label: '生成同款', icon: <SparkleIcon />, onClick: () => recreateFrom(node.id) })
+        }
+        items.push({ label: '下载', icon: <DownloadIcon />, href: downloadUrl(node.data.assetId) }, { sep: true })
+      }
+      items.push(delItem)
+      return { x: ctxMenu.x, y: ctxMenu.y, items }
+    }
+    if (node.type === 'gen' || node.type === 'agen') {
+      return {
+        x: ctxMenu.x,
+        y: ctxMenu.y,
+        items: [
+          { label: '复制卡片', icon: <CopyIcon />, shortcut: 'Ctrl+D', onClick: () => duplicate(node.id) },
+          { sep: true },
+          delItem,
+        ],
+      }
+    }
+    if (node.type === 'refset') {
+      return {
+        x: ctxMenu.x,
+        y: ctxMenu.y,
+        items: [
+          { label: '添加空槽位', icon: <CollectionIcon />, onClick: () => editSlots(node.id, ss => [...ss, { id: uid('s') }]) },
+          { label: '解散集合', icon: <ImageIcon />, onClick: () => dissolve(node.id) },
+          { sep: true },
+          delItem,
+        ],
+      }
+    }
+    return { x: ctxMenu.x, y: ctxMenu.y, items: [delItem] }
+  }, [ctxMenu, nodes, models.length, addWhiteboard, addGenCard, addVideoCard, addAudioCard, addRefset, continueFrom, mergeIntoRefset, openCompose, editImage, editAudio, recreateFrom, resolveRecreateSpec, duplicate, editSlots, dissolve, rf, showToast])
+
+  const selectedImages = nodes.filter(n => n.selected && n.type === 'image' && !n.data.pending && n.data.assetId)
+  const selectedImageIsWhiteboard = !!(selectedImages[0] as ImageNodeType | undefined)?.data.whiteboard
   const selectedImageIsEdited = !!(selectedImages[0] as ImageNodeType | undefined)?.data.markup
   const viewport = useViewport()
   const selBar = (() => {
@@ -1160,13 +1950,22 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
 
   return (
     <CanvasContext.Provider value={actions}>
-      <div className={bundle ? 'board lifting' : 'board'} onDrop={onDrop} onDragOver={e => e.preventDefault()}>
+      <div
+        className={bundle ? 'board lifting' : 'board'}
+        onDrop={onDrop}
+        onDragOver={e => e.preventDefault()}
+        onPointerDownCapture={e => { if (e.button === 2) rightDown.current = { x: e.clientX, y: e.clientY } }}
+        onContextMenu={onBoardContextMenu}
+      >
         <ReactFlow
           nodes={nodes} edges={shownEdges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
           onNodesChange={handleNodesChange} onEdgesChange={handleEdgesChange}
           onNodeDragStart={onNodeDragStart} onNodeDragStop={onNodeDragStop}
           onConnect={onConnect} onConnectStart={onConnectStart} onConnectEnd={onConnectEnd} isValidConnection={isValidConnection}
+          onMoveStart={() => setCtxMenu(null)}
           onMoveEnd={(_e, vp) => { viewportRef.current = vp; void saveNow() }}
+          onNodeContextMenu={onNodeContextMenu}
+          onSelectionContextMenu={onSelectionContextMenu}
           minZoom={0.1} maxZoom={2} selectionOnDrag selectionMode={SelectionMode.Partial} panOnDrag={[1, 2]} panActivationKeyCode="Space"
           selectionKeyCode={null} multiSelectionKeyCode={['Shift', 'Meta', 'Control']}
           onSelectionStart={e => { marqueeStart.current = { x: e.clientX, y: e.clientY } }} onSelectionEnd={onSelectionEnd}
@@ -1207,14 +2006,20 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
           <Panel position="top-right" className="toolbar who"><UsageBadge /><CloudBadge /><UserMenu /></Panel>
           {layersOpen && <LayersPanel nodes={nodes} onClose={() => setLayersOpen(false)} onFocus={focusNode} />}
           <Panel position="bottom-center" className="dock">
-            <button className="primary" onClick={addGenCard} disabled={!models.length} title="新建图片生成卡片（A）">
+            <button className="primary" onClick={() => addGenCard()} disabled={!models.length} title="新建图片生成卡片（A）">
               <BananaIcon /> 图片生成 <kbd>A</kbd>
             </button>
-            <button onClick={addVideoCard} title="新建视频生成卡片（V）：用小云雀 / LibTV / Lovart 生成视频，可连图作为首帧、尾帧或参考图">
+            <button onClick={() => addVideoCard()} title="新建视频生成卡片（V）：用小云雀 / LibTV / Lovart 生成视频，可连图作为首帧、尾帧或参考图">
               <VideoIcon /> 视频生成 <kbd>V</kbd>
+            </button>
+            <button onClick={() => addAudioCard()} title="新建音频生成卡片（S）：使用本地 Qwen3-TTS / Breeze TTS 2 生成语音，支持变速变调编辑">
+              <AudioIcon /> 音频生成 <kbd>S</kbd>
             </button>
             <button onClick={() => addRefset()} title="新建参考集合（R）：把多张参考图放在一起，连给任意图片生成卡片">
               <CollectionIcon /> 参考集合 <kbd>R</kbd>
+            </button>
+            <button onClick={() => void addWhiteboard()} title="新建白板（W）：可涂鸦、写字的空白画布卡片">
+              <WhiteboardIcon /> 白板 <kbd>W</kbd>
             </button>
             <span className="sep" />
             <button onClick={fitAll} title="适应画面（F）">适应画面 <kbd>F</kbd></button>
@@ -1224,7 +2029,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
               回收站{busyUploads ? `（${busyUploads}）` : ''}
             </button>
             <input ref={fileInput} type="file" accept="image/*" multiple hidden
-                   onChange={e => { placeImages(Array.from(e.target.files ?? [])); e.target.value = '' }} />
+                   onChange={e => { const at = uploadAtRef.current; uploadAtRef.current = undefined; placeImages(Array.from(e.target.files ?? []), at); e.target.value = '' }} />
           </Panel>
           {modelError && (
             <Panel position="top-center" className="banner">
@@ -1245,15 +2050,21 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
                     title="在右侧新建一张图片生成卡片，并把选中的图作为它的参考图（已连好线）">
               <BananaIcon />作为参考
             </button>
+            {selectedImages.length === 1 && resolveRecreateSpec(selectedImages[0]) && (
+              <button onClick={() => recreateFrom(selectedImages[0].id)}
+                      title="在附近新建一张相同参数的生成卡片，并附带原参考图">
+                <SparkleIcon />生成同款
+              </button>
+            )}
             {selectedImages.length === 1 && (selectedImages[0] as ImageNodeType).data.compose ? (
               <button onClick={() => openComposeEdit(selectedImages[0] as ImageNodeType)}
                       title="继续编辑合成图层和遮罩，保存后更新这张卡片">
                 <LayersIcon />再次编辑
               </button>
             ) : selectedImages.length === 1 && (
-              <button onClick={() => setMarkupFor(selectedImages[0].id)}
-                      title={selectedImageIsEdited ? '继续编辑裁剪和标记，保存后更新这张卡片' : '裁剪图片或添加标记，保存为新卡片'}>
-                <MarkIcon />{selectedImageIsEdited ? '再次编辑' : '添加编辑'}
+              <button onClick={() => void editImage(selectedImages[0].id)}
+                      title={selectedImageIsWhiteboard ? '在白板上涂鸦、写字或调整比例，保存后更新这张卡片' : selectedImageIsEdited ? '继续编辑裁剪和标记，保存后更新这张卡片' : '裁剪图片或添加标记，保存为新卡片'}>
+                <MarkIcon />{selectedImageIsWhiteboard ? '编辑白板' : selectedImageIsEdited ? '再次编辑' : '添加编辑'}
               </button>
             )}
             {selectedImages.length === 1 && upscale.enabled && (() => {
@@ -1281,10 +2092,11 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
             )}
           </div>
         )}
-        {markupNode && (
+        {markupNode && markupFor && (
           <MarkupEditor
-            markup={markupNode.data.markup ?? { base: markupNode.data.assetId, w: markupNode.data.w, h: markupNode.data.h, shapes: [] }}
+            markup={markupNode.data.markup ?? { base: markupFor.base, w: markupNode.data.w, h: markupNode.data.h, shapes: [] }}
             inPlace={!!markupNode.data.markup}
+            whiteboard={!!markupNode.data.whiteboard}
             onClose={() => setMarkupFor(null)}
             onSave={(info, mk) => saveMarkup(markupNode, info, mk)} />
         )}
@@ -1294,6 +2106,16 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
             inPlace={!!composeDraft.nodeId}
             onClose={() => setComposeDraft(null)}
             onSave={saveCompose} />
+        )}
+        {audioEditNode && (
+          <AudioEditor
+            assetId={audioEditNode.data.assetId}
+            fileName={audioEditNode.data.fileName || `${audioEditNode.data.label || 'voiceover'}.wav`}
+            initialEdit={audioEditNode.data.audioEdit}
+            inPlace={!!audioEditNode.data.audioEdit}
+            onClose={() => setAudioEditId(null)}
+            onSave={(res, edit, saveAsNew) => saveAudioEdit(audioEditNode, res, edit, saveAsNew)}
+          />
         )}
         {toast && <div key={toast.n} className={`toast${toast.err ? ' err' : ''}`}>{toast.text}</div>}
         {dropMenu && (
@@ -1309,6 +2131,15 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
               </button>
             </div>
           </>
+        )}
+        {ctxMenuView && (
+          <ContextMenu
+            x={ctxMenuView.x}
+            y={ctxMenuView.y}
+            title={ctxMenuView.title}
+            items={ctxMenuView.items}
+            onClose={() => setCtxMenu(null)}
+          />
         )}
         {previewId && (
           <div className="lightbox" onClick={() => setPreviewId(null)}>

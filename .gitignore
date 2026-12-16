@@ -7,3 +7,6 @@ __pycache__/
 .pytest_tmp/
 logs/
 config.json.*
+audio_service/runtime/
+audio_service/workspace_data/
+upscale_service/runtime/

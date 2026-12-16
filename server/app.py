@@ -1,29 +1,34 @@
 """FastAPI app: boards, assets, jobs, models; also serves the built web UI."""
 from __future__ import annotations
 
+from pathlib import Path
 import re
 import sqlite3
 import asyncio
+import json
 import time
 import uuid
 from urllib.parse import quote
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import boards_io
-from .assets import AssetError, asset_path, save_image_bytes, thumbnail_path
+from .assets import AUDIO_MIME, AssetError, asset_path, save_audio_bytes, save_image_bytes, thumbnail_path
+from .audio_client import AudioServiceClient
+from .comfy import ComfyError
 from .config import SIZE_ORDER, ROOT, Settings, load_settings
 from .db import BoardConflict, Store
 from .errors import GenError
 from .gateway import GatewayClient
-from .jobs import JobRunner, job_percent
+from .jobs import FLOW_IMAGE_TOOLS, JobRunner, job_percent
 from .rules import (CLOUD_PROVIDERS, DEFAULT_RATIOS, FREE_PROVIDERS, REF_LIMITS, SOURCE_NAMES, combo_is_free,  # noqa: F401
-                    mentions_to_ordinals, resolve_size, upscale_info, upscale_options)
+                    mentions_to_ordinals, resolve_size, upscale_backend, upscale_info, upscale_options)
+from .upscale_client import UpscaleServiceClient
 
 
 USER_RE = re.compile(r"^[\w一-鿿\- ]{1,32}$")
@@ -42,7 +47,7 @@ class JobRequest(BaseModel):
     model: str                      # the aggregation API's model id, e.g. flow:Nano Banana 2.1 (a card saved earlier may still hold the old key)
     ratio: str = "16:9"
     size: str = "1K"
-    prompt: str = Field(min_length=1, max_length=20000)
+    prompt: str = Field(default="", max_length=20000)
     refs: list[str] = Field(default_factory=list, max_length=14)
     count: int = Field(default=1, ge=1, le=8)
     quality: str = ""               # quality tier of the models that have one (low / medium / high ...); empty = the platform's default
@@ -68,18 +73,46 @@ class UpscaleBody(BaseModel):
     size: Optional[str] = None      # which resolution to enlarge to (4K / 6K ...); default the first one offered
 
 
+class AudioJobRequest(BaseModel):
+    board: Optional[str] = None
+    node: Optional[str] = None
+    model: str
+    text: str = Field(default="", max_length=50000)
+    voice_desc: str = Field(default="", max_length=10000)
+    count: int = Field(default=1, ge=1, le=4)
+    seed: int = -1
+    stream_preview: bool = False
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
+class AudioEditOpenBody(BaseModel):
+    asset_id: str = Field(pattern=r"^[0-9a-f]{40}$")
+    file_name: Optional[str] = None
+
+
 class BoardBody(BaseModel):
     name: Optional[str] = Field(default=None, max_length=80)
     data: Optional[dict] = None
     base_rev: Optional[int] = None   # the revision this client loaded; a newer one saved elsewhere is not overwritten
 
 
-def create_app(settings: Optional[Settings] = None, gateway: Optional[GatewayClient] = None) -> FastAPI:
+def create_app(
+    settings: Optional[Settings] = None,
+    gateway: Optional[GatewayClient] = None,
+    audio: Optional[AudioServiceClient] = None,
+    upscale: Optional[UpscaleServiceClient] = None,
+) -> FastAPI:
     settings = settings or load_settings()
     store = Store(settings.db_path)
     settings.assets_dir.mkdir(parents=True, exist_ok=True)
     gateway = gateway or GatewayClient(settings.gateway_url, settings.gateway_key)
-    runner = JobRunner(settings, store, gateway)
+    audio = audio or AudioServiceClient(settings.audio_url, auto_start=settings.audio_auto_start, timeout=settings.audio_timeout)
+    upscale_svc = upscale or UpscaleServiceClient(
+        settings.upscale_url,
+        auto_start=settings.upscale_auto_start,
+        timeout=settings.upscale_timeout,
+    )
+    runner = JobRunner(settings, store, gateway, audio=audio, upscale=upscale_svc)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -89,9 +122,14 @@ def create_app(settings: Optional[Settings] = None, gateway: Optional[GatewayCli
         yield
         await runner.shutdown()
         await gateway.close()
+        await audio.close()
+        if runner._upscale_client is not None:
+            await runner._upscale_client.close()
 
     app = FastAPI(title="Flow Canvas", lifespan=lifespan)
-    app.state.settings, app.state.store, app.state.runner, app.state.gateway = settings, store, runner, gateway
+    app.state.settings, app.state.store, app.state.runner, app.state.gateway, app.state.audio, app.state.upscale = (
+        settings, store, runner, gateway, audio, upscale_svc
+    )
 
     def decode_user(x_user: Optional[str] = Header(default=None)) -> str:
         """The X-User header carries the user's uuid; a plain name still works for clients from before ids existed."""
@@ -172,13 +210,16 @@ def create_app(settings: Optional[Settings] = None, gateway: Optional[GatewayCli
             declared = [str(r).upper() for r in (info.get("resolutions") or (caps.get("resolution") or {}).get("enum") or [])]
             raw_sizes = declared or (["1K", "2K", "4K"] if pid in CLOUD_PROVIDERS else ["1K"])
             sizes = raw_sizes
-            if pid == "flow":
+            tool = FLOW_IMAGE_TOOLS.get(m.get("key")) if pid == "flow" else None
+            if tool:
+                sizes = (declared or ["2K", "4K", "8K"]) if tool == "upsample" else []
+            elif pid == "flow":
                 sizes = [z for z in SIZE_ORDER if resolve_size(settings, raw_sizes, z)]
                 if not sizes:
                     continue
             out.append({"key": m["id"], "legacy": m.get("key"), "name": m["name"], "ratios": ratios, "sizes": sizes, "provider": pid,
                         "tag": SOURCE_NAMES.get(pid, pid), "refs": True, "kind": "image", "free": m.get("free"),
-                        "qualities": m.get("qualities") or [], "_raw_sizes": raw_sizes, "_gw": m})
+                        "qualities": m.get("qualities") or [], "tool": tool, "_raw_sizes": raw_sizes, "_gw": m})
         return out
 
     def for_user(models: list[dict], paid: bool) -> list[dict]:
@@ -190,10 +231,10 @@ def create_app(settings: Optional[Settings] = None, gateway: Optional[GatewayCli
             if not paid:
                 gw = m.get("_gw") or {}
                 qs = [""] + list(m.get("qualities") or [])
-                combos = [[z, q] for z in m["sizes"] for q in qs if combo_is_free(gw, z, q)]
+                combos = [[z, q] for z in (m["sizes"] or [""]) for q in qs if combo_is_free(gw, z, q)]
                 if not combos:
                     continue
-                item["sizes"] = list(dict.fromkeys(c[0] for c in combos))
+                item["sizes"] = list(dict.fromkeys(c[0] for c in combos if c[0]))
                 item["qualities"] = [q for q in (m.get("qualities") or []) if any(c[1] == q for c in combos)]
                 item["combos"] = combos if m["provider"] not in FREE_PROVIDERS else None
             out.append(item)
@@ -345,12 +386,17 @@ def create_app(settings: Optional[Settings] = None, gateway: Optional[GatewayCli
         if not meta or not path or not path.exists():
             raise HTTPException(404, "图片不存在")
         headers = {"Cache-Control": "public, max-age=31536000, immutable"}
+        if meta["mime"] in ("image/svg+xml", "application/json"):
+            headers["X-Content-Type-Options"] = "nosniff"
+            headers["Content-Security-Policy"] = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:"
         if download:
             ext = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif",
-                   "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov"}.get(meta["mime"], "img")
+                   "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov",
+                   "audio/wav": "wav", "audio/flac": "flac", "audio/mpeg": "mp3", "audio/ogg": "ogg", "audio/mp4": "m4a",
+                   "image/svg+xml": "svg", "application/json": "json"}.get(meta["mime"], "img")
             headers["Content-Disposition"] = f'attachment; filename="{asset_id[:12]}.{ext}"'
             return FileResponse(path, media_type=meta["mime"], headers=headers)
-        if w and meta["mime"].startswith("image/"):
+        if w and meta["mime"].startswith("image/") and meta["mime"] != "image/svg+xml":
             thumb = thumbnail_path(settings, asset_id, w)
             mime = meta["mime"] if thumb == path else "image/webp"
             return FileResponse(thumb, media_type=mime, headers=headers)
@@ -376,14 +422,28 @@ def create_app(settings: Optional[Settings] = None, gateway: Optional[GatewayCli
             gw = next((m["_gw"] for m in await image_models() if m["key"] == body.model), None) or next(m for m in listed if m["id"] == body.model)
             if not combo_is_free(gw, body.size, body.quality):
                 raise HTTPException(403, "这个模型 / 选项会消耗积分，需要管理员在控制台给你开通「积分模型」")
-        limit = REF_LIMITS.get(provider, 9)
+        model = next(m for m in listed if m["id"] == body.model)
+        tool = FLOW_IMAGE_TOOLS.get(model.get("key")) if provider == "flow" else None
+        if (not tool or tool == "svg") and not body.prompt.strip():
+            raise HTTPException(422, "请输入提示词")
+        if tool and tool != "svg" and not body.refs:
+            raise HTTPException(400, "请连接一张参考图")
+        if tool and body.count != 1:
+            raise HTTPException(400, "Flow 图像工具每次处理一项")
+        limit = 1 if tool else REF_LIMITS.get(provider, 9)
         if len(body.refs) > limit:
             raise HTTPException(400, f"最多带 {limit} 张参考图")
         for rid in body.refs:
             if not store.get_asset(rid):
                 raise HTTPException(400, "参考图已不存在，请重新添加")
         resolution, extra_up = body.size, {}
-        if provider == "flow":   # Flow's own 1K / 2K, or a smaller size that ComfyUI then enlarges (4K / 6K)
+        if tool:
+            resolution = body.size.upper() if tool == "upsample" else ""
+            if tool == "upsample":
+                sizes = (model.get("info") or {}).get("resolutions") or ["2K", "4K", "8K"]
+                if resolution not in {s.upper() for s in sizes}:
+                    raise HTTPException(400, "请选择此 Flow 放大工具支持的分辨率")
+        elif provider == "flow":   # Flow's own 1K / 2K, or a smaller size that ComfyUI then enlarges (4K / 6K)
             shown = next((m for m in await image_models() if m["key"] == body.model), None)
             if shown is None:
                 raise HTTPException(400, "该模型已被管理员关闭")
@@ -392,11 +452,20 @@ def create_app(settings: Optional[Settings] = None, gateway: Optional[GatewayCli
                 raise HTTPException(400, f"{body.size} 分辨率已被管理员关闭或暂不可用")
             resolution, upscale_to, engine = route
             if upscale_to:
-                extra_up = {"upscale_to": upscale_to, "engine": engine, "size": body.size.upper()}
+                backend = upscale_backend(settings, body.size, engine)
+                try:
+                    if backend == "upscale":
+                        await runner.upscale_client().ping()
+                    else:
+                        await runner.comfy_client().ping()
+                except ComfyError as exc:
+                    raise HTTPException(503, f"{body.size.upper()} 放大服务不可用：{exc}（或改选 1K / 2K）")
+                extra_up = {"upscale_to": upscale_to, "engine": engine, "size": body.size.upper(), "upscale_backend": backend}
         ids = runner.submit(user=user, board=body.board, node=body.node, model=f"cloud:{body.model}",
                             prompt=body.prompt.strip(), refs=body.refs, count=body.count,
                             extra={"cloud": {"kind": "image", "provider": provider, "model": name, "ratio": body.ratio,
-                                             "resolution": resolution, "quality": body.quality, "refs": body.refs}, **extra_up})
+                                             "resolution": resolution, "quality": body.quality, "refs": body.refs,
+                                             "tool": tool}, **extra_up})
         return {"jobs": ids}
 
     @app.post("/api/upscale")
@@ -413,8 +482,16 @@ def create_app(settings: Optional[Settings] = None, gateway: Optional[GatewayCli
         if not bigger:
             raise HTTPException(400, f"这张图已经有 {long_edge} 像素，没有更大的放大档位了")
         opt = next((o for o in bigger if o["size"] == (body.size or "").upper()), bigger[0])
-        ids = runner.submit(user=user, board=body.board, node=None, model="comfy:upscale", prompt="", refs=[body.asset],
-                            extra={"standalone": True, "upscale_to": opt["target"], "engine": opt["engine"], "size": opt["size"]})
+        backend = upscale_backend(settings, opt["size"], opt["engine"])
+        try:
+            if backend == "upscale":
+                await runner.upscale_client().ping()
+            else:
+                await runner.comfy_client().ping()
+        except ComfyError as exc:
+            raise HTTPException(503, f"放大服务不可用：{exc}")
+        ids = runner.submit(user=user, board=body.board, node=None, model=f"{backend}:upscale", prompt="", refs=[body.asset],
+                            extra={"standalone": True, "upscale_to": opt["target"], "engine": opt["engine"], "size": opt["size"], "upscale_backend": backend})
         return {"jobs": ids, "label": opt["size"]}
 
     @app.get("/api/jobs")
@@ -424,14 +501,24 @@ def create_app(settings: Optional[Settings] = None, gateway: Optional[GatewayCli
         out = []
         for j in rows:
             item = {k: j[k] for k in ("id", "node", "status", "progress", "error", "result_asset", "model")}
-            item["kind"] = (j["extra"].get("cloud") or {}).get("kind", "video") if j["extra"].get("cloud") else "image"
-            cloud = j["extra"].get("cloud") or {}   # who made it: shown at the bottom-left of the result card
-            item["label"] = f"{SOURCE_NAMES.get(cloud.get('provider'), cloud.get('provider'))} · {cloud.get('model')}" if cloud.get("provider") and cloud.get("model") else ""
+            ex = j["extra"]
+            if ex.get("audio"):
+                item["kind"] = "audio"
+                ameta = ex.get("audio_meta") or {}
+                item["label"] = ameta.get("model_name") or ex["audio"].get("model_name") or ex["audio"].get("model") or "本地语音"
+                if ameta:
+                    item["audio_meta"] = ameta
+            else:
+                item["kind"] = (ex.get("cloud") or {}).get("kind", "video") if ex.get("cloud") else "image"
+                cloud = ex.get("cloud") or {}   # who made it: shown at the bottom-left of the result card
+                item["label"] = f"{SOURCE_NAMES.get(cloud.get('provider'), cloud.get('provider'))} · {cloud.get('model')}" if cloud.get("provider") and cloud.get("model") else ""
             pct = job_percent(j, time.time())
             if pct > 0:
                 item["progress"] = f"{pct}%"
             asset = store.get_asset(j["result_asset"]) if j["result_asset"] else None
             item["result_w"], item["result_h"] = (asset["w"], asset["h"]) if asset else (None, None)
+            if ex.get("result_files"):
+                item["result_files"] = ex["result_files"]
             out.append(item)
         return {"jobs": out}
 
@@ -536,6 +623,192 @@ def create_app(settings: Optional[Settings] = None, gateway: Optional[GatewayCli
         if not job or job["user"] != user:
             raise HTTPException(404, "任务不存在")
         return {"cancelled": runner.cancel(job_id)}
+
+    # ---- standalone local audio generation & studio editor (proxied to audio_service)
+    @app.get("/api/audio/models")
+    async def audio_models(user: str = user_dep):
+        if not audio.enabled:
+            return {"enabled": False, "models": [], "ffmpeg": None}
+        try:
+            data = await audio.models()
+            return {"enabled": True, "models": data.get("models") or [], "ffmpeg": data.get("ffmpeg")}
+        except GenError as exc:
+            raise HTTPException(502, str(exc))
+
+    @app.post("/api/audio/jobs")
+    async def create_audio_jobs(body: AudioJobRequest, user: str = user_dep):
+        if not audio.enabled:
+            raise HTTPException(503, "音频服务未配置")
+        text = body.text.strip()
+        if not text:
+            raise HTTPException(422, "请输入语音文本")
+        try:
+            listed = (await audio.models()).get("models") or []
+        except GenError as exc:
+            raise HTTPException(502, str(exc))
+        model_info = next((m for m in listed if m["key"] == body.model), None)
+        if not model_info:
+            raise HTTPException(400, f"未知音频模型：{body.model}")
+        if not model_info.get("installed"):
+            raise HTTPException(400, f"音频模型未安装：{model_info.get('name') or body.model}")
+        ids = runner.submit(
+            user=user,
+            board=body.board,
+            node=body.node,
+            model=f"audio:{body.model}",
+            prompt=text,
+            refs=[],
+            count=body.count,
+            extra={
+                "audio": {
+                    "model": body.model,
+                    "model_name": model_info.get("name") or body.model,
+                    "voice_desc": body.voice_desc.strip(),
+                    "seed": int(body.seed),
+                    "stream_preview": bool(body.stream_preview),
+                    "options": body.options or {},
+                }
+            },
+        )
+        return {"jobs": ids}
+
+    @app.get("/api/audio/jobs/{job_id}/stream")
+    async def audio_job_stream(job_id: str):
+        if not re.fullmatch(r"[0-9a-f]{16}", job_id):
+            raise HTTPException(404, "任务不存在")
+
+        async def event_iter():
+            # Wait briefly for stream buffer registration
+            buf = None
+            for _ in range(40):
+                buf = runner.get_audio_stream(job_id)
+                if buf is not None:
+                    break
+                job = store.get_job(job_id)
+                if not job or job["status"] in ("done", "failed", "cancelled"):
+                    yield f"event: done\ndata: {json.dumps({'status': job['status'] if job else 'missing'})}\n\n"
+                    return
+                await asyncio.sleep(0.15)
+            if buf is None:
+                yield "event: done\ndata: {}\n\n"
+                return
+            sent_meta = False
+            sent_idx = 0
+            while True:
+                if not sent_meta and buf.get("meta"):
+                    sent_meta = True
+                    yield f"event: meta\ndata: {json.dumps(buf['meta'], ensure_ascii=False)}\n\n"
+                chunks = buf["chunks"]
+                while sent_idx < len(chunks):
+                    yield f"event: chunk\ndata: {json.dumps(chunks[sent_idx], ensure_ascii=False)}\n\n"
+                    sent_idx += 1
+                if buf.get("done"):
+                    if buf.get("error"):
+                        yield f"event: error\ndata: {json.dumps({'error': buf['error']}, ensure_ascii=False)}\n\n"
+                    else:
+                        yield "event: done\ndata: {}\n\n"
+                    return
+                async with buf["cond"]:
+                    try:
+                        await asyncio.wait_for(buf["cond"].wait(), timeout=5.0)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+
+        return StreamingResponse(
+            event_iter(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post("/api/audio/upload")
+    async def upload_audio(request: Request, x_file_name: Optional[str] = Header(default=None), user: str = user_dep):
+        from urllib.parse import unquote
+
+        limit = max(settings.max_upload_bytes, 100 * 1024 * 1024)
+        data = await read_body(request, limit, "音频")
+        fname = unquote((x_file_name or "audio.wav").strip()) or "audio.wav"
+        ext = Path(fname).suffix.lower()
+        if ext not in AUDIO_MIME:
+            raise HTTPException(400, f"不支持的音频格式：{ext or '未知'}")
+        saved = save_audio_bytes(settings, store, data, ext)
+        duration = 0.0
+        sample_rate = 24000
+        channels = 1
+        if audio.enabled:
+            try:
+                probed = await audio.edit_probe(data, fname)
+                duration = float(probed.get("duration") or 0.0)
+                sample_rate = int(probed.get("sampleRate") or 24000)
+                channels = int(probed.get("channels") or 1)
+            except Exception:
+                pass
+        return {**saved, "file_name": fname, "duration": duration, "sample_rate": sample_rate, "channels": channels}
+
+    @app.post("/api/audio/edit/open")
+    async def audio_edit_open(body: AudioEditOpenBody, user: str = user_dep):
+        meta = store.get_asset(body.asset_id)
+        p = asset_path(settings, body.asset_id)
+        if not meta or not p.exists():
+            raise HTTPException(404, "音频素材不存在")
+        ext = {"audio/wav": ".wav", "audio/flac": ".flac", "audio/mpeg": ".mp3", "audio/ogg": ".ogg", "audio/mp4": ".m4a"}.get(meta["mime"], ".wav")
+        fname = (body.file_name or f"{body.asset_id[:12]}{ext}").strip()
+        try:
+            sess = await audio.edit_create_session(p.read_bytes(), fname)
+        except GenError as exc:
+            raise HTTPException(502, str(exc))
+        sess["sourceUrl"] = f"/api/audio/edit/file/{sess['fileId']}/source.wav"
+        return sess
+
+    @app.post("/api/audio/edit/render")
+    async def audio_edit_render(body: dict[str, Any], user: str = user_dep):
+        try:
+            res = await audio.edit_render(body)
+        except GenError as exc:
+            raise HTTPException(502, str(exc))
+        fid = body.get("fileId")
+        fn = res.get("filename") or "source.wav"
+        res["audioUrl"] = f"/api/audio/edit/file/{fid}/{fn}"
+        return res
+
+    @app.get("/api/audio/edit/file/{file_id}/{file_name}")
+    async def audio_edit_file(file_id: str, file_name: str, request: Request, download: int = 0, name: Optional[str] = None):
+        if not re.fullmatch(r"[0-9a-fA-F]{6,40}", file_id) or not re.fullmatch(r"[A-Za-z0-9_.\-]+", file_name) or ".." in file_name:
+            raise HTTPException(404, "音频文件不存在")
+        try:
+            r = await audio.edit_fetch_audio(file_id, file_name, range_header=request.headers.get("range"))
+        except GenError as exc:
+            raise HTTPException(502, str(exc))
+        headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-store"}
+        for hk in ("content-range", "content-length"):
+            if hk in r.headers:
+                headers[hk.title()] = r.headers[hk]
+        if download == 1:
+            dl_name = quote((name or file_name).strip() or file_name)
+            headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{dl_name}"
+        mime = r.headers.get("content-type") or ("audio/flac" if file_name.endswith(".flac") else "audio/wav")
+        return Response(content=r.content, status_code=r.status_code, media_type=mime, headers=headers)
+
+    @app.post("/api/audio/edit/commit")
+    async def audio_edit_commit(body: dict[str, Any], user: str = user_dep):
+        payload = {**body, "isExport": True, "format": body.get("format") or "wav", "bitDepth": int(body.get("bitDepth") or 24)}
+        try:
+            res = await audio.edit_render(payload)
+            fid = str(body.get("fileId") or "")
+            fn = str(res.get("filename") or "")
+            if not fid or not fn:
+                raise GenError("渲染结果文件缺失")
+            fetched = await audio.edit_fetch_audio(fid, fn)
+        except GenError as exc:
+            raise HTTPException(502, str(exc))
+        ext = ".flac" if payload["format"] == "flac" else ".wav"
+        saved = save_audio_bytes(settings, store, fetched.content, ext)
+        return {
+            **saved,
+            "duration": float(res.get("duration") or 0.0),
+            "sampleRate": int(res.get("sampleRate") or 24000),
+            "channels": int(res.get("channels") or 1),
+            "engineLabel": res.get("engineLabel") or "",
+        }
 
     @app.exception_handler(HTTPException)
     async def http_error(_request: Request, exc: HTTPException):

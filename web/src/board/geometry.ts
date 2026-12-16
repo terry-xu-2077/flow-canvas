@@ -1,5 +1,5 @@
 import type { Edge } from '@xyflow/react'
-import { GEN_WIDTH, IMAGE_WIDTH, REFSET_WIDTH, VIDEO_WIDTH, type CanvasNode } from '../types'
+import { AGEN_HEIGHT, AGEN_WIDTH, AUDIO_HEIGHT, AUDIO_WIDTH, GEN_WIDTH, IMAGE_WIDTH, REFSET_WIDTH, VIDEO_WIDTH, type CanvasNode } from '../types'
 
 export const FINAL = new Set(['done', 'failed', 'cancelled'])
 export const GEN_EST_HEIGHT = 290
@@ -33,6 +33,12 @@ export function nodeBox(n: CanvasNode) {
   if (n.type === 'video') {
     const width = w ?? VIDEO_WIDTH
     return { w: width, h: n.height ?? n.measured?.height ?? Math.round((width * n.data.h) / n.data.w) }
+  }
+  if (n.type === 'audio') {
+    return { w: w ?? AUDIO_WIDTH, h: n.height ?? n.measured?.height ?? AUDIO_HEIGHT }
+  }
+  if (n.type === 'agen') {
+    return { w: w ?? AGEN_WIDTH, h: n.height ?? n.measured?.height ?? AGEN_HEIGHT }
   }
   if (n.type === 'refset') return { w: w ?? REFSET_WIDTH, h: n.height ?? n.measured?.height ?? 200 }
   return { w: w ?? GEN_WIDTH, h: n.height ?? n.measured?.height ?? GEN_EST_HEIGHT }

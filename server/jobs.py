@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
 import statistics
@@ -13,21 +14,33 @@ from typing import Optional
 
 from PIL import Image
 
-from .assets import AssetError, asset_path, save_image_bytes, save_video_bytes
+from .assets import FLOW_FILE_MIME, AssetError, asset_path, gateway_reference_bytes, save_audio_bytes, save_flow_file, save_image_bytes, save_video_bytes
+from .audio_client import AudioServiceClient
 from .comfy import ComfyClient, ComfyError
 from .comfy_workflows import UPSCALERS
 from .config import SIZE_ORDER, SIZE_TARGET, Settings
 from .db import Store
 from .errors import GenError
 from .gateway import GatewayClient
+from .rules import upscale_backend
+from .upscale_client import UpscaleServiceClient
 
 FINAL = {"done", "failed", "cancelled"}
+GATEWAY_REFERENCE_VERSION = "optimized-v1:"
+FLOW_IMAGE_TOOLS = {
+    "gemini-flow-svg": "svg",
+    "gemini-flow-layers": "layers",
+    "gemini-flow-segments": "segments",
+    "flow-image-upsample": "upsample",
+}
 
 
 def job_percent(job: dict, now: float) -> int:
     """Progress guess for a running job: elapsed time against how long the Flow step and the ComfyUI enlarge step took
     for earlier jobs (the real step times are not reported by either service)."""
     ex = job.get("extra") or {}
+    if ex.get("audio"):
+        return 0
     if job.get("status") != "running" or not job.get("started") or (ex.get("cloud") and ex["cloud"].get("provider") != "flow"):
         return 0   # aggregation-API jobs report their own progress text (Flow jobs keep the timed two-step estimate)
     est_f, est_u = float(ex.get("est_flow") or 45), float(ex.get("est_up") or 90)
@@ -48,14 +61,26 @@ def job_percent(job: dict, now: float) -> int:
 
 
 class JobRunner:
-    def __init__(self, settings: Settings, store: Store, gateway: GatewayClient):
+    def __init__(
+        self,
+        settings: Settings,
+        store: Store,
+        gateway: GatewayClient,
+        audio: Optional[AudioServiceClient] = None,
+        upscale: Optional[UpscaleServiceClient] = None,
+    ):
         self.settings = settings
         self.store = store
         self.gateway = gateway
+        self.audio = audio
+        self._upscale_client = upscale
         self.poll_interval = 3.0   # seconds between status checks of a gateway task
         self._user_sems: dict[str, asyncio.Semaphore] = {}   # per-user gate for Flow images
         self._tasks: dict[str, asyncio.Task] = {}
         self._comfy_sem = asyncio.Semaphore(1)   # one GPU job at a time
+        self._audio_sem = asyncio.Semaphore(1)
+        self._audio_streams: dict[str, dict] = {}
+        self._reference_encode_sem = asyncio.Semaphore(2)
         self._comfy: Optional[ComfyClient] = None
         self._closing = False   # set while the service shuts down: running jobs are left to be resumed on the next start
         self._upload_locks: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
@@ -113,6 +138,17 @@ class JobRunner:
             self._comfy = ComfyClient(self.settings.comfy_url)
         return self._comfy
 
+    def upscale_client(self) -> UpscaleServiceClient:
+        if not self.settings.upscale_url:
+            raise ComfyError("没有配置本地放大服务，请在控制台「子服务」页配置")
+        if self._upscale_client is None or self._upscale_client.base_url != self.settings.upscale_url:
+            self._upscale_client = UpscaleServiceClient(
+                self.settings.upscale_url,
+                auto_start=self.settings.upscale_auto_start,
+                timeout=self.settings.upscale_timeout,
+            )
+        return self._upscale_client
+
     def submit(self, *, user: str, board: Optional[str], node: Optional[str], model: str,
                prompt: str, refs: list[str], count: int = 1, extra: Optional[dict] = None) -> list[str]:
         ids = []
@@ -162,7 +198,7 @@ class JobRunner:
                 est_f, est_u = self._estimates(job["extra"].get("upscale_to"))
                 job["extra"].update(est_flow=est_f, est_up=est_u)
                 self.store.merge_extra(job_id, {"est_flow": est_f, "est_up": est_u})
-                limit = self.settings.gateway_timeout + (self.settings.comfy_timeout if job["extra"].get("upscale_to") else 0)
+                limit = self.settings.gateway_timeout + (max(self.settings.comfy_timeout, self.settings.upscale_timeout) if job["extra"].get("upscale_to") else 0)
                 await asyncio.wait_for(self._execute(job), timeout=limit)
         except asyncio.CancelledError:
             if not self._closing:   # a service shutdown leaves the job as it is, so the next start can pick it up again
@@ -177,7 +213,7 @@ class JobRunner:
                                   error=f"{type(exc).__name__}: {exc}"[:400])
 
     async def _upscale(self, job: dict, data: bytes, strict: bool) -> bytes:
-        """Enlarge image bytes with ComfyUI so the long edge reaches job.extra.upscale_to."""
+        """Enlarge image bytes via local upscale_service (SeedVR2) or ComfyUI so the long edge reaches job.extra.upscale_to."""
         job_id, target = job["id"], int(job["extra"]["upscale_to"])
         with Image.open(io.BytesIO(data)) as im:
             w, h = im.size
@@ -186,14 +222,36 @@ class JobRunner:
                 raise ComfyError(f"这张图已经有 {max(w, h)} 像素，不需要放大到 {target}")
             return data
         name = job["extra"].get("engine") or self.settings.comfy_engine
+        size = job["extra"].get("size") or next((z for z in SIZE_ORDER if SIZE_TARGET[z] == target), f"{target}px")
+        tag = f"放大到 {size}" if job["extra"].get("standalone") else f"第 2 步 · 放大到 {size}"
+        backend = job["extra"].get("upscale_backend") or upscale_backend(self.settings, size, name)
+
+        if backend == "upscale":
+            client = self.upscale_client()
+            scfg = self.settings.upscale_seedvr2 or {}
+            await self._progress(job_id, f"{tag} · 等待本地放大服务…")
+            async with self._comfy_sem:
+                await self._progress(job_id, f"{tag} · 本地 SeedVR2 处理中…")
+                t_up = time.time()
+                self.store.merge_extra(job_id, {"up_start": t_up})
+                job["extra"]["up_start"] = t_up
+                result = await client.upscale(
+                    data,
+                    target,
+                    color_correction=str(scfg.get("color_correction") or "lab"),
+                    tile=int(scfg.get("tile") or 512),
+                    steps=int(scfg.get("steps") or 1),
+                    unet_path=str(scfg.get("unet_path") or scfg.get("unet") or ""),
+                    vae_path=str(scfg.get("vae_path") or scfg.get("vae") or ""),
+                )
+                self.store.merge_extra(job_id, {"t_up": time.time() - t_up})
+                return result
+
         engine = UPSCALERS.get(name)
         if not engine:
             raise ComfyError(f"未知的放大方案：{name}")
         cfg = self.settings.comfy_pid if name == "pid" else self.settings.comfy_seedvr2
         client = self.comfy_client()
-
-        size = job["extra"].get("size") or next((z for z in SIZE_ORDER if SIZE_TARGET[z] == target), f"{target}px")
-        tag = f"放大到 {size}" if job["extra"].get("standalone") else f"第 2 步 · 放大到 {size}"
 
         async def on_progress(text: str) -> None:
             await self._progress(job_id, f"{tag} · {text}")
@@ -213,6 +271,9 @@ class JobRunner:
     async def _execute(self, job: dict) -> None:
         job_id = job["id"]
         extra = job["extra"]
+        if extra.get("audio"):
+            await self._execute_audio(job)
+            return
         if extra.get("standalone"):
             src = asset_path(self.settings, job["refs"][0]) if job["refs"] else None
             if not src or not src.exists():
@@ -233,18 +294,20 @@ class JobRunner:
 
         async def load(asset_id: str) -> str:
             """The gateway's media id of this picture: uploaded once, then re-used while the gateway still has it."""
-            asset = self.store.get_asset(asset_id)
             path = asset_path(self.settings, asset_id)
-            if not asset or not path.exists():
-                raise GenError("参考图已不存在，请重新添加")
             async with self._upload_lock(asset_id):   # cards with several images share their references: upload each picture once
-                if asset.get("gw_ref") and await self.gateway.media_exists(asset["gw_ref"]):
-                    return asset["gw_ref"]
-                asset = self.store.get_asset(asset_id) or asset
-                if asset.get("gw_ref") and await self.gateway.media_exists(asset["gw_ref"]):
-                    return asset["gw_ref"]
-                mid = await self.gateway.media_upload(path.read_bytes())
-                self.store.set_gw_ref(asset_id, mid)
+                asset = self.store.get_asset(asset_id)
+                if not asset or not path.exists():
+                    raise GenError("参考图已不存在，请重新添加")
+                cached = asset.get("gw_ref") or ""
+                if cached.startswith(GATEWAY_REFERENCE_VERSION):
+                    mid = cached.removeprefix(GATEWAY_REFERENCE_VERSION)
+                    if mid and await self.gateway.media_exists(mid):
+                        return mid
+                async with self._reference_encode_sem:
+                    data = await asyncio.to_thread(gateway_reference_bytes, path)
+                mid = await self.gateway.media_upload(data)
+                self.store.set_gw_ref(asset_id, GATEWAY_REFERENCE_VERSION + mid)
                 return mid
 
         kind = c.get("kind", "video")
@@ -266,6 +329,11 @@ class JobRunner:
                 body["last_frame"] = await load(c["last"])
             if c.get("refs"):
                 body["ref_images"] = list(await asyncio.gather(*[load(a) for a in c["refs"]]))
+            if c.get("tool"):
+                body = {"provider": c["provider"], "model": c["model"], "prompt": job["prompt"],
+                        "params": {"ratio": c["ratio"], "resolution": c["resolution"], "count": 1},
+                        "inputs": {"ref_images": body.get("ref_images", [])}, "meta": body["meta"],
+                        "idempotency_key": job_id}
             started = time.time()
             task = await self.gateway.submit(body, kind)
             task_id = task["id"]
@@ -298,18 +366,27 @@ class JobRunner:
             except Exception:
                 pass
             raise
-        out = next((o for o in task.get("outputs") or [] if o.get("type") == kind), None)
+        outputs = task.get("outputs") or []
+        if c.get("tool") in ("svg", "layers", "segments"):
+            await self._save_flow_outputs(job_id, outputs, c["tool"])
+            return
+        out = next((o for o in outputs if o.get("type") == kind), None)
         if not out:
             raise GenError(f"云端任务完成了，但没有{'图片' if kind == 'image' else '视频'}结果")
         await self._progress(job_id, "下载结果…")
         data = await self.gateway.download(out["url"])
+        done_progress = "完成"
         if kind == "image":
             extra = job["extra"]
             if extra.get("upscale_to"):   # Flow 4K / 6K: the gateway made the smaller size, ComfyUI enlarges it
                 now = time.time()
                 job["extra"]["flow_done"] = now
                 self.store.merge_extra(job_id, {"flow_done": now, "t_flow": now - started})
-                data = await self._upscale(job, data, False)
+                try:
+                    data = await self._upscale(job, data, False)
+                except ComfyError as exc:
+                    self.store.merge_extra(job_id, {"upscale_failed": str(exc)[:200]})
+                    done_progress = "已完成（放大失败，已保留原图，请检查放大服务）"
             elif job["extra"].get("cloud", {}).get("provider") == "flow":
                 self.store.merge_extra(job_id, {"t_flow": time.time() - started})
             saved = save_image_bytes(self.settings, self.store, data, limit=False)
@@ -317,5 +394,150 @@ class JobRunner:
             ext = "." + out["file"].rsplit(".", 1)[-1] if "." in (out.get("file") or "") else ".mp4"
             saved = save_video_bytes(self.settings, self.store, data, ext)
         self.store.merge_extra(job_id, {"cost": (task.get("info") or {}).get("cost")})
-        self.store.update_job(job_id, status="done", finished=time.time(), progress="完成",
+        self.store.update_job(job_id, status="done", finished=time.time(), progress=done_progress,
                               result_asset=saved["id"], error=None)
+
+    def get_audio_stream(self, job_id: str) -> Optional[dict]:
+        return self._audio_streams.get(job_id)
+
+    async def _execute_audio(self, job: dict) -> None:
+        job_id = job["id"]
+        acfg = job["extra"]["audio"]
+        if not self.audio or not self.audio.enabled:
+            raise GenError("音频生成服务未配置")
+
+        stream_buf: Optional[dict] = None
+        if acfg.get("stream_preview"):
+            stream_buf = {
+                "chunks": [],
+                "meta": None,
+                "done": False,
+                "error": None,
+                "cond": asyncio.Condition(),
+            }
+            self._audio_streams[job_id] = stream_buf
+
+        try:
+            await self._progress(job_id, "启动音频服务…")
+            await self.audio.ensure_running()
+            await self._progress(job_id, "排队中…")
+            async with self._audio_sem:
+                payload = {
+                    "model": acfg["model"],
+                    "text": job["prompt"],
+                    "voice_desc": acfg.get("voice_desc") or "",
+                    "seed": int(acfg.get("seed", -1)),
+                    "options": acfg.get("options") or {},
+                }
+                if stream_buf is not None:
+                    await self._progress(job_id, "边生成边试听中…")
+                    wav_bytes = b""
+                    meta: dict = {}
+                    async for ev in self.audio.stream_generate(payload):
+                        etype = ev.get("event")
+                        edata = ev.get("data") or {}
+                        if etype == "meta":
+                            stream_buf["meta"] = edata
+                            async with stream_buf["cond"]:
+                                stream_buf["cond"].notify_all()
+                        elif etype == "chunk":
+                            stream_buf["chunks"].append(edata)
+                            async with stream_buf["cond"]:
+                                stream_buf["cond"].notify_all()
+                        elif etype == "done":
+                            wav_b64 = edata.get("wav_b64") or ""
+                            wav_bytes = base64.b64decode(wav_b64) if wav_b64 else b""
+                            meta = {
+                                "seed": edata.get("seed", -1),
+                                "duration": edata.get("duration", 0.0),
+                                "sample_rate": edata.get("sample_rate", 24000),
+                                "channels": edata.get("channels", 1),
+                                "model": edata.get("model") or acfg["model"],
+                                "model_name": edata.get("model_name") or "",
+                            }
+                        elif etype == "error":
+                            raise GenError(edata.get("error") or "流式语音生成失败")
+                    if not wav_bytes:
+                        raise GenError("语音生成完成但未返回音频数据")
+                else:
+                    await self._progress(job_id, "音频生成中…")
+                    wav_bytes, meta = await self.audio.generate(payload)
+
+            saved = save_audio_bytes(self.settings, self.store, wav_bytes, ".wav")
+            self.store.merge_extra(job_id, {"audio_meta": meta})
+            self.store.update_job(
+                job_id,
+                status="done",
+                finished=time.time(),
+                progress="完成",
+                result_asset=saved["id"],
+                error=None,
+            )
+            if stream_buf is not None:
+                stream_buf["done"] = True
+                async with stream_buf["cond"]:
+                    stream_buf["cond"].notify_all()
+        except Exception as exc:
+            if stream_buf is not None:
+                stream_buf["error"] = str(exc)
+                stream_buf["done"] = True
+                async with stream_buf["cond"]:
+                    stream_buf["cond"].notify_all()
+            raise
+        finally:
+            if stream_buf is not None:
+                async def _expire_stream(jid: str) -> None:
+                    await asyncio.sleep(30)
+                    self._audio_streams.pop(jid, None)
+
+                asyncio.create_task(_expire_stream(job_id))
+
+    async def _save_flow_outputs(self, job_id: str, outputs: list[dict], tool: str) -> None:
+        await self._progress(job_id, "下载结果…")
+        files = []
+        primary = None
+        layers = []
+        layer_indexes = {}
+        for output_index, out in enumerate(outputs):
+            ext = "." + (out.get("file") or "").rsplit(".", 1)[-1].lower()
+            if ext in FLOW_FILE_MIME:
+                data = await self.gateway.download(out["url"])
+                saved = save_flow_file(self.settings, self.store, data, ext)
+                label = "分层 SVG" if ext == ".svg" else "分割结果 JSON" if tool == "segments" else "图层数据 JSON"
+                if tool == "layers" and ext == ".json":
+                    layer_indexes = {
+                        layer["output_index"]: layer["index"]
+                        for layer in json.loads(data).get("layers", [])
+                        if isinstance(layer.get("output_index"), int) and isinstance(layer.get("index"), int)
+                    }
+            elif out.get("type") == "image":
+                saved = save_image_bytes(self.settings, self.store, await self.gateway.download(out["url"]), limit=False)
+                primary = primary or saved["id"]
+                label = f"图层 {len(layers) + 1}"
+            else:
+                continue
+            file = {"id": saved["id"], "mime": saved["mime"], "label": label}
+            files.append(file)
+            if tool == "layers" and out.get("type") == "image" and ext not in FLOW_FILE_MIME:
+                file.update(w=saved["w"], h=saved["h"])
+                layers.append((output_index, file))
+        if not files:
+            raise GenError("Flow 没有返回可用的结果文件")
+        if layers:
+            for output_index, file in layers:
+                if output_index in layer_indexes:
+                    file["label"] = f"图层 {layer_indexes[output_index] + 1}"
+            composite = await asyncio.to_thread(self._composite_flow_layers, [file for _, file in layers])
+            primary = save_image_bytes(self.settings, self.store, composite, limit=False)["id"]
+        self.store.merge_extra(job_id, {"result_files": files})
+        self.store.update_job(job_id, status="done", finished=time.time(), progress="完成", result_asset=primary, error=None)
+
+    def _composite_flow_layers(self, layers: list[dict]) -> bytes:
+        # The API returns the background first, followed by full-canvas transparent layers.
+        width, height = max(layer["w"] for layer in layers), max(layer["h"] for layer in layers)
+        with Image.new("RGBA", (width, height)) as composite, io.BytesIO() as output:
+            for layer in layers:
+                with Image.open(asset_path(self.settings, layer["id"])) as source, source.convert("RGBA") as rgba:
+                    composite.alpha_composite(rgba)
+            composite.save(output, format="PNG")
+            return output.getvalue()

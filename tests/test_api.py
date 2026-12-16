@@ -69,14 +69,20 @@ def test_text_to_image_job_end_to_end(env):
 
 def test_reference_pictures_are_uploaded_once_and_tags_go_through(env):
     client, fake = env
-    ref = client.post("/api/assets", content=png((1, 2, 3))).json()["id"]
+    original = png((1, 2, 3), size=(5000, 500))
+    ref = client.post("/api/assets", content=original).json()["id"]
+    fake.media["legacy"] = original
+    client.app.state.store.set_gw_ref(ref, "legacy")
     for _ in range(2):
         job = wait_job(client, client.post("/api/jobs", json={"model": "flow:Nano Banana 2.1", "prompt": "<Picture 1> 在海边",
                                                                "refs": [ref]}).json()["jobs"][0])
         assert job["status"] == "done", job
-    assert len(fake.media) == 1                                                      # the gateway got the picture once
     body = fake.submitted[0]
-    assert fake.media[body["ref_images"][0]] == png((1, 2, 3)) and body["prompt"] == "<Picture 1> 在海边"
+    assert len(fake.media) == 2 and body["ref_images"] == fake.submitted[1]["ref_images"]
+    assert body["ref_images"] != ["legacy"] and body["prompt"] == "<Picture 1> 在海边"
+    with Image.open(io.BytesIO(fake.media[body["ref_images"][0]])) as optimized:
+        assert optimized.format == "JPEG" and optimized.size == (4096, 410)
+    assert client.get(f"/api/assets/{ref}").content == original
 
 
 def test_failed_generation_reports_the_gateways_message(env):

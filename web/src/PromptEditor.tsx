@@ -14,6 +14,7 @@ function makeChip(index: number, ref?: RefInfo) {
   chip.className = `pchip${ref ? '' : ' missing'}`
   chip.contentEditable = 'false'
   chip.dataset.raw = `<Picture ${index}>`
+  chip.dataset.refIndex = String(index)
   if (ref) {
     const img = document.createElement('img')
     img.src = assetUrl(ref.assetId, 96)
@@ -29,7 +30,7 @@ function makeChip(index: number, ref?: RefInfo) {
   const label = document.createElement('span')
   label.textContent = `图${index}`
   chip.append(label)
-  chip.title = ref ? `第 ${index} 张参考图` : `没有第 ${index} 张参考图：把画布上的图片连线到本卡片`
+  if (!ref) chip.title = `没有第 ${index} 张参考图：把画布上的图片连线到本卡片`
   return chip
 }
 
@@ -71,15 +72,24 @@ function serialize(root: Node): string {
 }
 
 interface Menu { q: string; active: number; x: number; y: number; chip: HTMLElement | null }
+interface Preview { asset: RefInfo; index: number; x: number; y: number; width: number; height: number }
+
+function referenceChip(target: EventTarget | null) {
+  return target instanceof Element ? target.closest<HTMLElement>('.pchip') : null
+}
 
 export default function PromptEditor(props: {
   value: string; refs: (RefInfo | undefined)[]; onChange: (v: string) => void; onSubmit: () => void
+  autoFocus?: boolean; onEscape?: () => void
 }) {
-  const { value, refs, onChange, onSubmit } = props
+  const { value, refs, onChange, onSubmit, autoFocus, onEscape } = props
   const el = useRef<HTMLDivElement>(null)
   const emitted = useRef(value)         // last value this editor produced itself
   const rangeRef = useRef<Range | null>(null)
+  const menuEl = useRef<HTMLDivElement>(null)
+  const blurTimer = useRef<number | undefined>(undefined)
   const [menu, setMenu] = useState<Menu | null>(null)
+  const [preview, setPreview] = useState<Preview | null>(null)
   const refsKey = refs.map(r => r?.assetId ?? '-').join(',')
   const shownKey = useRef('')
 
@@ -95,7 +105,25 @@ export default function PromptEditor(props: {
     if (typing) return
     shownKey.current = key
     renderRich(node, value, refs)
+    setPreview(null)
   }, [value, refsKey]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => () => window.clearTimeout(blurTimer.current), [])
+
+  useEffect(() => {
+    if (!autoFocus) return
+    const node = el.current
+    if (!node) return
+    node.focus()
+    const sel = getSelection()
+    if (sel) {
+      const r = document.createRange()
+      r.selectNodeContents(node)
+      r.collapse(false)
+      sel.removeAllRanges()
+      sel.addRange(r)
+    }
+  }, [autoFocus])
 
   const read = () => serialize(el.current!)
   const emit = () => { const v = read(); emitted.current = v; onChange(v) }
@@ -153,6 +181,7 @@ export default function PromptEditor(props: {
   // Also runs while an IME is composing: a Chinese IME keeps the typed "@" in its composition buffer, so waiting
   // for the composition to end would never show the menu for it.
   const onInput = (e: React.SyntheticEvent) => {
+    setPreview(null)
     emit()
     // pinyin still being composed is not a search term: show every reference until the text is committed
     const composing = e.type === 'compositionupdate' || (!!(e.nativeEvent as InputEvent).isComposing && e.type !== 'compositionend')
@@ -182,7 +211,7 @@ export default function PromptEditor(props: {
       e.preventDefault()
       return
     }
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); onSubmit() }
+    if (e.key === 'Escape' && onEscape && !e.nativeEvent.isComposing) { e.preventDefault(); onEscape(); return }
   }
 
   const onPaste = (e: React.ClipboardEvent) => {
@@ -207,29 +236,70 @@ export default function PromptEditor(props: {
 
   const onPointerDown = (e: React.PointerEvent) => {
     e.stopPropagation()
-    const chip = (e.target as HTMLElement).closest?.('.pchip') as HTMLElement | null
+    setPreview(null)
+    const chip = referenceChip(e.target)
     if (chip && el.current?.contains(chip)) {
+      window.clearTimeout(blurTimer.current)
       e.preventDefault()
       setMenu({ q: '', active: 0, chip, ...place(chip.getBoundingClientRect()) })
     }
   }
 
+  const onMouseOver = (e: React.MouseEvent) => {
+    const chip = referenceChip(e.target)
+    if (menu || !chip || chip === referenceChip(e.relatedTarget)) return
+    const index = Number(chip.dataset.refIndex)
+    const asset = refs[index - 1]
+    if (!asset) return
+    const box = chip.getBoundingClientRect()
+    const width = Math.min(248, innerWidth - 16)
+    const height = Math.min(220, innerHeight * 0.55, (width - 2) * (asset.w > 0 && asset.h > 0 ? asset.h / asset.w : 1))
+    const cardHeight = height + 32
+    const below = box.bottom + 8
+    const top = below + cardHeight <= innerHeight - 8 ? below : box.top - cardHeight - 8
+    setPreview({ asset, index, width, height,
+      x: Math.max(8, Math.min(box.left, innerWidth - width - 8)),
+      y: Math.max(8, Math.min(top, innerHeight - cardHeight - 8)),
+    })
+  }
+
+  const onMouseOut = (e: React.MouseEvent) => {
+    const chip = referenceChip(e.target)
+    if (chip && chip !== referenceChip(e.relatedTarget)) setPreview(null)
+  }
+
+  const previewOpen = preview !== null
   useEffect(() => {
-    if (!menu) return
+    if (!previewOpen) return
+    const hide = () => setPreview(null)
+    window.addEventListener('resize', hide)
+    window.addEventListener('scroll', hide, true)
+    window.addEventListener('wheel', hide, true)
+    return () => {
+      window.removeEventListener('resize', hide)
+      window.removeEventListener('scroll', hide, true)
+      window.removeEventListener('wheel', hide, true)
+    }
+  }, [previewOpen])
+
+  const menuOpen = menu !== null
+  useEffect(() => {
+    if (!menuOpen) return
     const close = (e: PointerEvent) => {
-      const t = e.target as HTMLElement
-      if (!t.closest?.('.at-menu') && !el.current?.contains(t)) setMenu(null)
+      if (!menuEl.current || !e.composedPath().includes(menuEl.current)) setMenu(null)
     }
     document.addEventListener('pointerdown', close, true)
     return () => document.removeEventListener('pointerdown', close, true)
-  }, [menu])
+  }, [menuOpen])
 
   const onBlur = () => {
     emit()
-    setTimeout(() => {
+    window.clearTimeout(blurTimer.current)
+    blurTimer.current = window.setTimeout(() => {
       const node = el.current
       if (!node || document.activeElement === node) return
       setMenu(null)
+      setPreview(null)
       shownKey.current = refsKey
       renderRich(node, emitted.current, refs)
     }, 120)
@@ -241,12 +311,17 @@ export default function PromptEditor(props: {
     <div className="pe-wrap nodrag nowheel nopan">
       <div
         ref={el} className="pe" contentEditable suppressContentEditableWarning spellCheck={false}
-        data-placeholder="描述你想生成的画面…（@ 引用参考图，Ctrl+Enter 生成）"
+        data-placeholder="描述你想生成的画面…（@ 引用参考图）"
         onInput={onInput} onCompositionUpdate={onInput} onCompositionEnd={onInput} onKeyDown={onKeyDown} onKeyUp={e => e.stopPropagation()} onPaste={onPaste} onCopy={onCopy}
-        onPointerDown={onPointerDown} onBlur={onBlur}
+        onPointerDown={onPointerDown} onMouseOver={onMouseOver} onMouseOut={onMouseOut} onBlur={onBlur}
       />
+      {preview && !menu && createPortal(
+        <div className="pchip-preview" style={{ left: preview.x, top: preview.y, width: preview.width }}>
+          <img src={assetUrl(preview.asset.assetId, 512)} alt={`参考图 ${preview.index}`} style={{ height: preview.height }} />
+          <div><b>图 {preview.index}</b>{preview.asset.w > 0 && preview.asset.h > 0 && <span>{preview.asset.w} × {preview.asset.h}</span>}</div>
+        </div>, document.body)}
       {menu && createPortal(
-        <div className="at-menu" style={{ left: menu.x, top: menu.y }} onPointerDown={e => { e.preventDefault(); e.stopPropagation() }}>
+        <div ref={menuEl} className="at-menu" style={{ left: menu.x, top: menu.y }} onPointerDown={e => { e.preventDefault(); e.stopPropagation() }}>
           <div className="at-head"><b>{menu.chip ? '替换引用' : '引用参考'}</b><span>↑↓ 选择 · Enter 插入 · Esc 关闭</span></div>
           {items.map((r, i) => (
             <div key={r.index} className={`at-row${i === Math.min(menu.active, items.length - 1) ? ' on' : ''}`}

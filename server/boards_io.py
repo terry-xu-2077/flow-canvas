@@ -8,14 +8,17 @@ import uuid
 import zipfile
 from pathlib import Path
 
-from .assets import AssetError, asset_path, save_image_bytes, save_video_bytes
+from .assets import FLOW_FILE_MIME, AssetError, asset_path, save_audio_bytes, save_flow_file, save_image_bytes, save_video_bytes
 from .config import Settings
 from .db import Store
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 VIDEO_EXTS = (".mp4", ".webm", ".mov")
+AUDIO_EXTS = (".wav", ".flac", ".mp3", ".ogg", ".m4a")
 MIME_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif",
-            "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov"}
+            "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov",
+            "audio/wav": "wav", "audio/flac": "flac", "audio/mpeg": "mp3", "audio/ogg": "ogg", "audio/mp4": "m4a",
+            **{mime: ext[1:] for ext, mime in FLOW_FILE_MIME.items()}}
 DEFAULT_VIEWPORT = {"x": 40, "y": 40, "zoom": 0.6}
 
 
@@ -51,17 +54,30 @@ def import_full(settings: Settings, store: Store, zf: zipfile.ZipFile, name: str
             save_image_bytes(settings, store, zf.read(i))
         except AssetError:
             continue
-    for i in zf.infolist():   # generated videos that came along
+    for i in zf.infolist():   # generated videos & audio that came along
         ext = Path(i.filename).suffix.lower()
         if not i.is_dir() and ext in VIDEO_EXTS and i.filename.startswith("assets/"):
             save_video_bytes(settings, store, zf.read(i), ext)
+        if not i.is_dir() and ext in AUDIO_EXTS and i.filename.startswith("assets/"):
+            save_audio_bytes(settings, store, zf.read(i), ext)
+        if not i.is_dir() and ext in FLOW_FILE_MIME and i.filename.startswith("assets/") and 0 < i.file_size <= settings.max_upload_bytes:
+            save_flow_file(settings, store, zf.read(i), ext)
     nodes = []
     for n in data.get("nodes") or []:
         d = n.get("data") or {}
-        if n.get("type") in ("image", "video"):
-            if d.get("pending") or not d.get("assetId") or not store.get_asset(d["assetId"]):
+        if n.get("type") in ("image", "video", "audio"):
+            files = [f for f in (d.get("resultFiles") or []) if isinstance(f, dict)
+                     and isinstance(f.get("id"), str) and store.get_asset(f["id"])]
+            primary = d.get("assetId") if d.get("assetId") and store.get_asset(d["assetId"]) else ""
+            if d.get("pending") or not (primary or files):
                 continue  # unfinished placeholders and media that did not come along
-        elif n.get("type") in ("gen", "vgen"):
+            if isinstance(d.get("audioEdit"), dict) and d["audioEdit"].get("baseAssetId") and not store.get_asset(d["audioEdit"]["baseAssetId"]):
+                d = {**d, "audioEdit": None}
+            if "resultFiles" in d:
+                n["data"] = {**d, "assetId": primary, "resultFiles": files}
+            else:
+                n["data"] = d
+        elif n.get("type") in ("gen", "vgen", "agen"):
             n["data"] = {**d, "jobs": []}  # jobs belong to the old board; finished results are already nodes
         elif n.get("type") == "refset":
             n["data"] = {**d, "slots": [s if (not s.get("assetId") or store.get_asset(s["assetId"])) else {"id": s.get("id")}
@@ -124,12 +140,15 @@ def export_zip(settings: Settings, store: Store, board: dict) -> bytes:
     ids: list[str] = []
     for n in (board["data"].get("nodes") or []):
         d = n.get("data") or {}
-        found = [d.get("assetId")] if n.get("type") in ("image", "video") else (
+        found = [d.get("assetId")] if n.get("type") in ("image", "video", "audio") else (
             [s.get("assetId") for s in d.get("slots", [])] if n.get("type") == "refset" else [])
         if isinstance(d.get("markup"), dict):  # the untouched picture under an annotated card travels with it
             found.append(d["markup"].get("base"))
+        if isinstance(d.get("audioEdit"), dict):
+            found.append(d["audioEdit"].get("baseAssetId"))
         if isinstance(d.get("compose"), dict):
             found.extend(l.get("assetId") for l in (d["compose"].get("layers") or []) if isinstance(l, dict))
+        found.extend(f.get("id") for f in (d.get("resultFiles") or []) if isinstance(f, dict) and isinstance(f.get("id"), str))
         for a in found:
             if a and a not in ids:
                 ids.append(a)

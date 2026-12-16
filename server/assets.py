@@ -11,6 +11,7 @@ from .config import Settings
 from .db import Store
 
 ALLOWED_FORMATS = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp", "GIF": "image/gif"}
+REFERENCE_MAX_EDGE = 4096
 
 
 class AssetError(ValueError):
@@ -48,14 +49,66 @@ def save_image_bytes(settings: Settings, store: Store, data: bytes, *, limit: bo
     return {"id": asset_id, "w": w, "h": h, "mime": ALLOWED_FORMATS[fmt]}
 
 
+def gateway_reference_bytes(path: Path) -> bytes:
+    """Encode a still reference for the gateway while keeping the board's original asset."""
+    try:
+        with Image.open(path) as source:
+            orientation = source.getexif().get(274, 1)
+            reusable = (
+                source.format in ("JPEG", "WEBP")
+                and max(source.size) <= REFERENCE_MAX_EDGE
+                and orientation == 1
+                and not getattr(source, "is_animated", False)
+                and source.mode in ("RGB", "RGBA", "L")
+            )
+            transparent = "A" in source.getbands() or "transparency" in source.info
+            profile = source.info.get("icc_profile") if source.mode in ("RGB", "RGBA") else None
+            color = {"icc_profile": profile} if profile else {}
+            with ImageOps.exif_transpose(source) as upright, upright.convert("RGBA" if transparent else "RGB") as image:
+                image.thumbnail((REFERENCE_MAX_EDGE, REFERENCE_MAX_EDGE), Image.Resampling.LANCZOS)
+                with io.BytesIO() as output:
+                    if transparent:
+                        image.save(output, "WEBP", quality=100, alpha_quality=100, **color)
+                        encoded = output.getvalue()
+                    else:
+                        image.save(output, "JPEG", quality=100, subsampling=0, optimize=True, **color)
+                        encoded = output.getvalue()
+                        # At quality 100, a detailed 4K JPEG can still be very large.
+                        if len(encoded) > 8 * 1024 * 1024:
+                            output.seek(0)
+                            output.truncate()
+                            image.save(output, "WEBP", quality=100, **color)
+                            if output.tell() < len(encoded):
+                                encoded = output.getvalue()
+            if reusable and path.stat().st_size <= len(encoded):
+                return path.read_bytes()
+            return encoded
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise AssetError("无法处理参考图，请重新添加图片") from exc
+
+
 VIDEO_MIME = {".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".mkv": "video/x-matroska"}
+AUDIO_MIME = {".wav": "audio/wav", ".flac": "audio/flac", ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".m4a": "audio/mp4"}
+FLOW_FILE_MIME = {".svg": "image/svg+xml", ".json": "application/json"}
 
 
 def save_video_bytes(settings: Settings, store: Store, data: bytes, ext: str = ".mp4") -> dict:
     """Store a generated video like an image asset (content-addressed; width/height are not known, so 0)."""
+    return _save_file(settings, store, data, VIDEO_MIME.get(ext.lower(), "video/mp4"))
+
+
+def save_audio_bytes(settings: Settings, store: Store, data: bytes, ext: str = ".wav") -> dict:
+    """Store a generated or edited audio file in the content-addressed asset store."""
+    return _save_file(settings, store, data, AUDIO_MIME.get(ext.lower(), "audio/wav"))
+
+
+def save_flow_file(settings: Settings, store: Store, data: bytes, ext: str) -> dict:
+    return _save_file(settings, store, data, FLOW_FILE_MIME[ext])
+
+
+def _save_file(settings: Settings, store: Store, data: bytes, mime: str) -> dict:
     if not data:
         raise AssetError("空文件")
-    mime = VIDEO_MIME.get(ext.lower(), "video/mp4")
     asset_id = hashlib.sha1(data).hexdigest()
     path = asset_path(settings, asset_id)
     path.parent.mkdir(parents=True, exist_ok=True)

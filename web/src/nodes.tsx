@@ -1,11 +1,15 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { Handle, NodeResizer, Position, useReactFlow, useStore, type NodeProps } from '@xyflow/react'
 import { qualityOptions, pickQuality, QUALITY_ZH } from './quality'
 import { api, assetUrl, downloadUrl, type FreeInfo, type ModelInfo, type VideoModel, type VideoModelInfo, type VideoQuote } from './api'
 import { useCanvas } from './CanvasContext'
-import { BananaIcon, BoltIcon, ImageIcon, RosetteIcon, SparkleIcon, VideoIcon } from './icons'
-import PromptEditor from './PromptEditor'
+import { BananaIcon, BoltIcon, ExpandIcon, ImageIcon, RetryIcon, RosetteIcon, SparkleIcon, VideoIcon, WhiteboardIcon } from './icons'
+import PromptEditor, { type RefInfo } from './PromptEditor'
 import { RefsetNode } from './RefsetNode'
+import { FlowLayerResult } from './board/FlowLayerResult'
+import { flowResultLayers } from './board/flowLayers'
+import { AudioGenNode, AudioNode } from './AudioNodes'
 import { type GenNodeType, type ImageNodeType, type VGenNodeType, type VideoNodeType } from './types'
 
 const FINAL = new Set(['done', 'failed', 'cancelled'])
@@ -73,6 +77,58 @@ const FREE_TIP = {
 const FREE_TEXT = { free: '免费', slow: '∞ 免费', quota: '限量免费' }
 function FreeMark({ kind }: { kind: 'free' | 'slow' | 'quota' | '' }) {
   return kind ? <i className={`free-mark ${kind}`} title={FREE_TIP[kind]}>{FREE_TEXT[kind]}</i> : null
+}
+
+function PromptModal(props: {
+  title: React.ReactNode
+  value: string
+  refs: (RefInfo | undefined)[]
+  canRun: boolean
+  submitting: boolean
+  onChange: (v: string) => void
+  onSubmit: () => void
+  onClose: () => void
+}) {
+  const { title, value, refs, canRun, submitting, onChange, onSubmit, onClose } = props
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
+  return createPortal(
+    <div
+      className="prompt-modal-mask"
+      onPointerDown={e => { if (e.target === e.currentTarget) onClose() }}
+    >
+      <div className="prompt-modal" role="dialog" aria-modal="true" aria-label="大窗口编辑提示词">
+        <div className="prompt-modal-head">
+          <span className="node-title">{title}</span>
+          <div className="prompt-modal-meta">
+            <span>{value.length} 字</span>
+            <button className="icon" title="关闭（Esc）" onClick={onClose}>✕</button>
+          </div>
+        </div>
+        <PromptEditor
+          value={value}
+          refs={refs}
+          onChange={onChange}
+          onSubmit={() => { if (canRun && !submitting) { onSubmit(); onClose() } }}
+          autoFocus
+          onEscape={onClose}
+        />
+        <div className="prompt-modal-foot">
+          <span className="prompt-modal-hint">@ 引用参考图 · Esc 关闭</span>
+          <div className="prompt-modal-btns">
+            <button onClick={onClose}>完成</button>
+            <button className="primary" disabled={!canRun || submitting} onClick={() => { onSubmit(); onClose() }}>
+              <SparkleIcon className="ico-spark" />{submitting ? '提交中…' : '生成'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  )
 }
 
 function Segmented<T extends string | number>(props: {
@@ -160,11 +216,13 @@ function ModelMenu({ models, value, active, onPick, onOpen }: {
 export const GenNode = memo(function GenNode({ id, data, selected }: NodeProps<GenNodeType>) {
   const canvas = useCanvas()
   const [open, setOpen] = useState(false)
+  const [expandPrompt, setExpandPrompt] = useState(false)
   const popRef = useRef<HTMLDivElement>(null)
   const [popUp, setPopUp] = useState<number | null>(null) // bottom offset (px, canvas units) when the settings pop opens upwards
   const model = canvas.models.find(m => m.key === data.model) ?? canvas.models.find(m => m.legacy === data.model || (data.model === 'gpt-image' && m.provider === 'chatgpt')) ?? canvas.models[0]
-  const running = data.jobs.some(j => !FINAL.has(j.status))
-  const size = model?.sizes.includes(data.size) ? data.size : (model?.sizes[0] ?? data.size)   // what is shown is what is sent
+  const tool = model?.tool
+  const showPrompt = tool !== 'segments' && tool !== 'upsample'
+  const size = model?.sizes.includes(data.size) ? data.size : (model?.sizes[0] ?? (tool ? '' : data.size))   // what is shown is what is sent
   const quality = pickQuality(model, size, data.quality)
   const qOptions = qualityOptions(model, size)
   const refSig = useRefSignature(id)
@@ -188,7 +246,9 @@ export const GenNode = memo(function GenNode({ id, data, selected }: NodeProps<G
     return () => { dead = true; clearTimeout(t) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [model?.key, size, quality, data.ratio])
-  const canRun = !!data.prompt.trim() && !!model && !noRefs
+  const toolRefs = new Set(refList.flatMap(ref => ref ? [ref.assetId] : [])).size
+  const refError = tool && (toolRefs > 1 ? '此工具一次只接受一张参考图' : tool !== 'svg' && !toolRefs ? '请连接一张参考图' : '')
+  const canRun = !!model && !noRefs && !refError && (!!data.prompt.trim() || (!!tool && tool !== 'svg'))
 
   useEffect(() => {
     if (!open) return
@@ -220,8 +280,8 @@ export const GenNode = memo(function GenNode({ id, data, selected }: NodeProps<G
     patch({
       model: next.key,
       ratio: next.ratios.includes(data.ratio) ? data.ratio : next.ratios[0],
-      size: next.sizes.includes(data.size) ? data.size : next.sizes[0],
-      quality: pickQuality(next, next.sizes.includes(data.size) ? data.size : next.sizes[0], data.quality),
+      size: next.sizes.includes(data.size) ? data.size : (next.sizes[0] ?? ''),
+      quality: pickQuality(next, next.sizes.includes(data.size) ? data.size : (next.sizes[0] ?? ''), data.quality),
     })
   }
 
@@ -232,18 +292,32 @@ export const GenNode = memo(function GenNode({ id, data, selected }: NodeProps<G
       <Handle type="target" position={Position.Left} />
       <div className="card-head">
         <span className="node-title"><BananaIcon className="ico-banana" />图片生成{refs > 0 ? ` · 参考图 ${refs}${data.onlyRefs ? ` · 发送 ${sentCount}` : ''}` : ''}</span>
-        <button className="icon nodrag copy-btn" title="复制卡片（Ctrl+D；按住 Alt 拖动卡片也可复制），保留参考引用线" onClick={() => canvas.duplicate(id)}>⧉</button>
+        <div className="card-head-actions">
+          <button className="icon nodrag copy-btn" title="复制卡片（Ctrl+D；按住 Alt 拖动卡片也可复制），保留参考引用线" onClick={() => canvas.duplicate(id)}>⧉</button>
+          {showPrompt && <button className="icon nodrag expand-btn" title="悬浮大窗口编辑提示词" onClick={() => setExpandPrompt(true)}><ExpandIcon /></button>}
+        </div>
       </div>
-      <PromptEditor
+      {showPrompt && expandPrompt && (
+        <PromptModal
+          title={<><BananaIcon className="ico-banana" />图片生成{refs > 0 ? ` · 参考图 ${refs}` : ''}</>}
+          value={data.prompt}
+          refs={refList}
+          canRun={canRun}
+          submitting={canvas.submitting.has(id)}
+          onChange={v => patch({ prompt: v })}
+          onSubmit={() => canvas.generate(id)}
+          onClose={() => setExpandPrompt(false)}
+        />
+      )}
+      {showPrompt && <PromptEditor
         value={data.prompt} refs={refList} onChange={v => patch({ prompt: v })}
         onSubmit={() => { if (canRun) canvas.generate(id) }}
-      />
+      />}
       <div className="foot nodrag">
         <button className={`summary${open ? " open" : ""}`} onClick={() => setOpen(o => !o)} title="图像设置">
-          {data.ratio} · {size}{quality ? ` · ${QUALITY_ZH[quality] ?? quality}` : ''} · {data.count} 张 <span className="caret">▾</span>
+          {data.ratio}{size ? ` · ${size}` : ''}{quality ? ` · ${QUALITY_ZH[quality] ?? quality}` : ''}{!tool ? ` · ${data.count} 张` : ''} <span className="caret">▾</span>
         </button>
         <ModelMenu models={canvas.models} value={model} active={!!selected} onPick={pickModel} onOpen={() => setOpen(false)} />
-        {running && <button onClick={() => canvas.cancelJobs(id)}>取消</button>}
         <button className="primary has-cost" disabled={!canRun || canvas.submitting.has(id)} onClick={() => canvas.generate(id)}>
           <span className="lbl"><SparkleIcon className="ico-spark" />{canvas.submitting.has(id) ? '提交中…' : '生成'}</span>
           {cloudModel && <CostChip quote={imgQuote} count={data.count} />}
@@ -261,31 +335,32 @@ export const GenNode = memo(function GenNode({ id, data, selected }: NodeProps<G
               </button>
             ))}
           </div>
-          <div className="pop-label">分辨率</div>
+          {!!model?.sizes.length && <><div className="pop-label">分辨率</div>
           <Segmented options={model?.sizes ?? []} value={size} onChange={v => patch({ size: v, quality: pickQuality(model, String(v), data.quality) })}
-                     mark={v => freeKind(model?.free, String(v), quality)} />
+                     mark={v => freeKind(model?.free, String(v), quality)} /></>}
           {qOptions.length > 0 && (<>
             <div className="pop-label">画质</div>
             <Segmented options={qOptions} value={quality} onChange={v => patch({ quality: v })} label={v => QUALITY_ZH[v] ?? v}
                        mark={v => freeKind(model?.free, size, v)} />
           </>)}
-          {refs > 0 && (<>
+          {!tool && refs > 0 && (<>
             <div className="pop-label">参考图</div>
             <button className={`pop-toggle${data.onlyRefs ? ' on' : ''}`} onClick={() => patch({ onlyRefs: !data.onlyRefs })}
                     title="打开后，只把提示词里 @ 引用的图发给生成服务；没引用的图不发送">
               <span className="box">{data.onlyRefs ? '✓' : ''}</span>仅发送引用的图
             </button>
           </>)}
-          {canvas.maxCount > 1 && (<>
+          {!tool && canvas.maxCount > 1 && (<>
             <div className="pop-label">一次生成</div>
             <Segmented options={Array.from({ length: canvas.maxCount }, (_, i) => i + 1)} value={data.count}
                        onChange={v => patch({ count: v })} label={n => `${n} 张`} />
           </>)}
         </div>
       )}
-      {(data.notice || noRefs || visibleJobs.length > 0) && (
+      {(data.notice || refError || noRefs || visibleJobs.length > 0) && (
         <div className="status-out nodrag nowheel">
           {data.notice && <div className="hint warn">{data.notice}</div>}
+          {refError && <div className="hint warn">{refError}</div>}
           {noRefs && <div className="hint warn">{model?.name} 暂不支持参考图：请断开参考图连线，或换一个模型</div>}
           {visibleJobs.length > 0 && (
             <ul className="jobs">
@@ -302,15 +377,37 @@ export const GenNode = memo(function GenNode({ id, data, selected }: NodeProps<G
   )
 })
 
-export const ImageNode = memo(function ImageNode({ data, selected }: NodeProps<ImageNodeType>) {
+export const ImageNode = memo(function ImageNode({ id, data, selected }: NodeProps<ImageNodeType>) {
   const canvas = useCanvas()
   if (data.pending) {
     const failed = data.status === 'failed'
+    const retrying = canvas.submitting.has(id)
     return (
       <>
         <div className={`card image pending${failed ? ' failed' : ''}${selected ? ' selected' : ''}`}>
           <Handle type="target" position={Position.Left} />
           <div className="shimmer" />
+          {!failed && (
+            <button
+              className="cancel-btn nodrag nopan"
+              title="取消生成"
+              disabled={data.progress === '取消中…'}
+              onClick={e => { e.stopPropagation(); canvas.cancelNode(id) }}
+            >
+              <span>{data.progress === '取消中…' ? '取消中…' : '✕ 取消'}</span>
+            </button>
+          )}
+          {failed && (
+            <button
+              className="retry-btn nodrag nopan"
+              title="重新生成"
+              disabled={retrying}
+              onClick={e => { e.stopPropagation(); canvas.retryNode(id) }}
+            >
+              <RetryIcon />
+              <span>{retrying ? '提交中…' : '重试'}</span>
+            </button>
+          )}
           <Handle type="source" position={Position.Right} />
         </div>
         <div className={`status-out nodrag${failed ? ' err' : ''}`}>
@@ -319,18 +416,52 @@ export const ImageNode = memo(function ImageNode({ data, selected }: NodeProps<I
       </>
     )
   }
-  const label = data.markup ? '已编辑' : data.label
+  const svg = data.resultFiles?.find(file => file.mime === 'image/svg+xml')
+  const layers = flowResultLayers(data)
+  if (layers.length && !data.markup && !data.compose) {
+    return <FlowLayerResult id={id} data={data} layers={layers} selected={selected} />
+  }
+  if (data.resultFiles?.length) {
+    const preview = data.assetId || svg?.id
+    return (
+      <>
+        <NodeResizer minWidth={180} minHeight={100} isVisible={selected} lineClassName="rz-line" handleClassName="rz-handle" />
+        <div className={`card image flow-result${selected ? ' selected' : ''}`}>
+          <Handle type="target" position={Position.Left} />
+          <div className="flow-result-preview">
+            {preview
+              ? <img src={assetUrl(preview, data.assetId ? 1280 : undefined)} alt={svg ? '分层 SVG 预览' : '图层预览'} draggable={false}
+                     onDoubleClick={() => { if (data.assetId) canvas.preview(data.assetId) }} />
+              : <span>{data.label}</span>}
+          </div>
+          <div className="flow-result-files nodrag nowheel" aria-label="下载结果文件">
+            {data.resultFiles.map((file, i) => <a key={`${file.id}-${i}`} href={downloadUrl(file.id)}>{file.label}</a>)}
+          </div>
+          {data.assetId && <Handle type="source" position={Position.Right} />}
+        </div>
+      </>
+    )
+  }
+  const isWhiteboard = !!data.whiteboard
+  const isEmptyWhiteboard = isWhiteboard && !(data.markup?.shapes.length)
+  const label = isWhiteboard ? '白板' : data.markup ? '已编辑' : data.label
   return (
     <>
     <NodeResizer minWidth={120} keepAspectRatio isVisible={selected} lineClassName="rz-line" handleClassName="rz-handle" />
-    <div className={`card image${selected ? ' selected' : ''}`}>
+    <div className={`card image${isWhiteboard ? ' whiteboard' : ''}${selected ? ' selected' : ''}`}>
       <Handle type="target" position={Position.Left} />
       <img
         className="nodrag-img" draggable={false} src={assetUrl(data.assetId, 1280)}
-        alt="" onDoubleClick={() => canvas.preview(data.assetId)}
+        alt="" onDoubleClick={() => (isEmptyWhiteboard ? canvas.editImage(id) : canvas.preview(data.assetId))}
       />
-      <div className="img-meta"><ImageIcon className="ico-image" /> {data.w} × {data.h}</div>
-      {label && <div className="img-label" title={data.markup ? label : `由 ${label} 生成`}>{label}</div>}
+      {isEmptyWhiteboard && (
+        <div className="wb-empty-hint" aria-hidden="true">
+          <WhiteboardIcon />
+          <span>双击涂鸦 / 写字</span>
+        </div>
+      )}
+      <div className="img-meta">{isWhiteboard ? <WhiteboardIcon className="ico-image" /> : <ImageIcon className="ico-image" />} {data.w} × {data.h}</div>
+      {label && <div className="img-label" title={isWhiteboard ? '白板（可涂鸦和写字）' : data.markup ? label : `由 ${label} 生成`}>{label}</div>}
       <Handle type="source" position={Position.Right} />
     </div>
     </>
@@ -378,6 +509,7 @@ const DEFAULT_VIDEO_RATIOS = ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9']
 export const VideoGenNode = memo(function VideoGenNode({ id, data, selected }: NodeProps<VGenNodeType>) {
   const canvas = useCanvas()
   const [open, setOpen] = useState(false)
+  const [expandPrompt, setExpandPrompt] = useState(false)
   const [list, setList] = useState<VideoList | null>(null)
   const [loadErr, setLoadErr] = useState('')
   const [info, setInfo] = useState<VideoModelInfo | null>(null)
@@ -386,7 +518,6 @@ export const VideoGenNode = memo(function VideoGenNode({ id, data, selected }: N
   const [popUp, setPopUp] = useState<number | null>(null)
   const models = list?.models ?? []
   const model = models.find(m => m.key === data.model) ?? models[0]
-  const running = data.jobs.some(j => !FINAL.has(j.status))
   const refSig = useRefSignature(id)
   const refs = useMemo(() => canvas.refCount(id), [canvas.refCount, id, refSig])   // eslint-disable-line react-hooks/exhaustive-deps
   const refList = useMemo(() => canvas.refsOf(id), [canvas.refsOf, id, refSig, data.refIds])   // eslint-disable-line react-hooks/exhaustive-deps
@@ -482,7 +613,22 @@ export const VideoGenNode = memo(function VideoGenNode({ id, data, selected }: N
       <Handle type="target" position={Position.Left} />
       <div className="card-head">
         <span className="node-title"><VideoIcon className="ico-banana" />视频生成 · {modeHint}{refs > 0 && data.onlyRefs ? ` · 发送 ${sentCount}` : ''}</span>
+        <div className="card-head-actions">
+          <button className="icon nodrag expand-btn" title="悬浮大窗口编辑提示词" onClick={() => setExpandPrompt(true)}><ExpandIcon /></button>
+        </div>
       </div>
+      {expandPrompt && (
+        <PromptModal
+          title={<><VideoIcon className="ico-banana" />视频生成 · {modeHint}</>}
+          value={data.prompt}
+          refs={refList}
+          canRun={canRun}
+          submitting={canvas.submitting.has(id)}
+          onChange={v => patch({ prompt: v })}
+          onSubmit={() => canvas.generateVideo(id)}
+          onClose={() => setExpandPrompt(false)}
+        />
+      )}
       <PromptEditor
         value={data.prompt} refs={refList} onChange={v => patch({ prompt: v })}
         onSubmit={() => { if (canRun) canvas.generateVideo(id) }}
@@ -492,7 +638,6 @@ export const VideoGenNode = memo(function VideoGenNode({ id, data, selected }: N
           {summary || '设置'} <span className="caret">▾</span>
         </button>
         <ModelMenu models={models} value={model} active={!!selected} onPick={key => patch({ model: key })} onOpen={() => { setOpen(false); refresh(true) }} />
-        {running && <button onClick={() => canvas.cancelJobs(id)}>取消</button>}
         <button className="primary has-cost" disabled={!canRun || canvas.submitting.has(id)} onClick={() => canvas.generateVideo(id)}>
           <span className="lbl"><SparkleIcon className="ico-spark" />{canvas.submitting.has(id) ? '提交中…' : '生成'}</span>
           <CostChip quote={quote} count={data.count} />
@@ -568,14 +713,37 @@ export const VideoGenNode = memo(function VideoGenNode({ id, data, selected }: N
   )
 })
 
-export const VideoNode = memo(function VideoNode({ data, selected }: NodeProps<VideoNodeType>) {
+export const VideoNode = memo(function VideoNode({ id, data, selected }: NodeProps<VideoNodeType>) {
+  const canvas = useCanvas()
   if (data.pending) {
     const failed = data.status === 'failed'
+    const retrying = canvas.submitting.has(id)
     return (
       <>
         <div className={`card image video pending${failed ? ' failed' : ''}${selected ? ' selected' : ''}`}>
           <Handle type="target" position={Position.Left} />
           <div className="shimmer" />
+          {!failed && (
+            <button
+              className="cancel-btn nodrag nopan"
+              title="取消生成"
+              disabled={data.progress === '取消中…'}
+              onClick={e => { e.stopPropagation(); canvas.cancelNode(id) }}
+            >
+              <span>{data.progress === '取消中…' ? '取消中…' : '✕ 取消'}</span>
+            </button>
+          )}
+          {failed && (
+            <button
+              className="retry-btn nodrag nopan"
+              title="重新生成"
+              disabled={retrying}
+              onClick={e => { e.stopPropagation(); canvas.retryNode(id) }}
+            >
+              <RetryIcon />
+              <span>{retrying ? '提交中…' : '重试'}</span>
+            </button>
+          )}
           <Handle type="source" position={Position.Right} />
         </div>
         <div className={`status-out nodrag${failed ? ' err' : ''}`}>
@@ -592,6 +760,7 @@ export const VideoNode = memo(function VideoNode({ data, selected }: NodeProps<V
       <video className="nodrag nowheel video-el" src={assetUrl(data.assetId)} controls loop playsInline preload="metadata" />
       <div className="img-meta">
         <VideoIcon className="ico-image" /> 视频
+        <button className="dl nodrag" onClick={() => canvas.recreateFrom(id)} title="在附近新建一张相同参数的视频生成卡片，并附带原参考图">生成同款</button>
         <a className="dl nodrag" href={downloadUrl(data.assetId)} title="下载视频">下载</a>
       </div>
       {data.label && <div className="img-label top" title={`由 ${data.label} 生成`}>{data.label}</div>}
@@ -601,4 +770,4 @@ export const VideoNode = memo(function VideoNode({ data, selected }: NodeProps<V
   )
 })
 
-export const nodeTypes = { gen: GenNode, image: ImageNode, refset: RefsetNode, vgen: VideoGenNode, video: VideoNode }
+export const nodeTypes = { gen: GenNode, image: ImageNode, refset: RefsetNode, vgen: VideoGenNode, video: VideoNode, agen: AudioGenNode, audio: AudioNode }

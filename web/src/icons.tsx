@@ -35,9 +35,78 @@ export const VideoIcon = (p: IconProps) => wrap('0 0 24 24', (
   <path fillRule="evenodd" d="M4 5h11a2 2 0 0 1 2 2v2.4l3.4-2a.8.8 0 0 1 1.2.7v8.8a.8.8 0 0 1-1.2.7l-3.4-2V17a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm0 1.6a.4.4 0 0 0-.4.4v10c0 .2.2.4.4.4h11c.2 0 .4-.2.4-.4V7a.4.4 0 0 0-.4-.4H4Zm5 2.3 4 3.1-4 3.1V8.9Z" />
 ), p)
 
+/** Audio generation card / audio result (microphone with sound wave). */
+export const AudioIcon = (p: IconProps) => wrap('0 0 24 24', (
+  <g fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+    <rect x="9" y="3" width="6" height="10" rx="3" />
+    <path d="M5 10a7 7 0 0 0 14 0" />
+    <path d="M12 17v4M8 21h8" />
+  </g>
+), p)
+
+/** Waveform / audio edit icon. */
+export const WaveIcon = (p: IconProps) => wrap('0 0 24 24', (
+  <g fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M3 12h2l2-5 3 10 3-13 3 11 2-3h3" />
+  </g>
+), p)
+
 /** Annotate: a pencil drawing a stroke. */
 export const MarkIcon = (p: IconProps) => wrap('0 0 24 24', (
   <path d="M16.9 3.3a2.1 2.1 0 0 1 3 0l.8.8a2.1 2.1 0 0 1 0 3L8.6 19.2 3.5 20.5l1.3-5.1L16.9 3.3Zm1.5 1.5L6.5 16.7l-.5 2.3 2.3-.6L20.2 6.5l-1.8-1.7ZM13 20.2h8v1.6h-8v-1.6Z" />
+), p)
+
+/** Whiteboard: blank board with a scribble stroke. */
+export const WhiteboardIcon = (p: IconProps) => wrap('0 0 24 24', (
+  <g fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+    <rect x="3" y="4" width="18" height="14" rx="2.5" />
+    <path d="M7.5 12.5c1.5-2.8 3.2-2.8 4.4 0s2.9 2.8 4.6-1.5" />
+    <path d="M8 21h8" />
+  </g>
+), p)
+
+/** Download: downward arrow into a tray. */
+export const DownloadIcon = (p: IconProps) => wrap('0 0 24 24', (
+  <g fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M12 4v11m0 0-4-4m4 4 4-4" />
+    <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+  </g>
+), p)
+
+/** Delete: trash bin. */
+export const TrashIcon = (p: IconProps) => wrap('0 0 24 24', (
+  <g fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M4 7h16" />
+    <path d="M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+    <path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12" />
+    <path d="M10 11v6M14 11v6" />
+  </g>
+), p)
+
+/** Duplicate / copy: overlapping rectangles. */
+export const CopyIcon = (p: IconProps) => wrap('0 0 24 24', (
+  <g fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+    <rect x="9" y="9" width="11" height="11" rx="2" />
+    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+  </g>
+), p)
+
+/** Expand / fullscreen editor: diagonal outward arrows. */
+export const ExpandIcon = (p: IconProps) => wrap('0 0 24 24', (
+  <g fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M15 3h6v6" />
+    <path d="M9 21H3v-6" />
+    <path d="M21 3l-7 7" />
+    <path d="M3 21l7-7" />
+  </g>
+), p)
+
+/** Retry: circular reload arrow. */
+export const RetryIcon = (p: IconProps) => wrap('0 0 24 24', (
+  <g fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
+    <path d="M21 3v5h-5" />
+  </g>
 ), p)
 
 /** Composite layers: stacked diamonds. */

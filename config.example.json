@@ -6,5 +6,21 @@
   "port": 8870,
   "disabled_sizes": [],
   "user_concurrency": 4,
-  "comfyui": { "url": "" }
+  "upscale_service": {
+    "url": "http://127.0.0.1:8876",
+    "auto_start": true,
+    "idle_unload_minutes": 30,
+    "seedvr2": {
+      "unet_path": "",
+      "vae_path": "",
+      "color_correction": "lab",
+      "tile": 512,
+      "steps": 1
+    }
+  },
+  "audio_service": {
+    "url": "http://127.0.0.1:8875",
+    "auto_start": true,
+    "idle_unload_minutes": 5
+  }
 }

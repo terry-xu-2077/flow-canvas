@@ -1,6 +1,7 @@
 /** Which sizes cost nothing: zero = 0 credits (['*'] = every size), slow = free only in the queued unlimited-slow mode. */
 export interface FreeInfo { zero?: string[]; quota?: string[]; slow?: { days: number; condition: string; res: string[]; extra?: string[] } }
 export interface ModelInfo {
+  tool?: 'svg' | 'layers' | 'segments' | 'upsample' | null
   free?: FreeInfo | null
   qualities?: string[]                    // quality tiers of this model (low / medium / high ...); [] = no such option
   combos?: [string, string][] | null      // users without credit-model access: the free [size, quality] pairs ('' = the default quality)
@@ -25,7 +26,7 @@ export interface VideoModelInfo {
 }
 export interface VideoModel extends Pick<ModelInfo, 'key' | 'name' | 'provider' | 'tag'> { vip?: boolean; info?: VideoModelInfo | null; free?: FreeInfo | null }
 export interface VideoJobRequest {
-  board: string; node: string; model: string; prompt: string; ratio: string; resolution: string
+  board: string; node: string | null; model: string; prompt: string; ratio: string; resolution: string
   duration: number; sound: boolean; mode: 'auto' | 'reference'; refs: string[]; count: number
 }
 export interface VideoQuote {
@@ -39,13 +40,93 @@ export interface CloudBalance {
   provider: string; name: string; ok: boolean; balance: number | string | null; expire: string; error: string
   unlimited: { name: string; days: number; condition: string }[]; detail: Record<string, number | string>
 }
+export interface AudioModelParam {
+  key: string
+  label: string
+  type: 'number' | 'select' | 'boolean'
+  default: number | string | boolean
+  min?: number
+  max?: number
+  step?: number
+  values?: string[]
+  valueLabels?: Record<string, string>
+}
+export interface AudioModelInfo {
+  key: string
+  name: string
+  family: 'qwen3_tts' | 'breeze_tts'
+  precision: string
+  installed: boolean
+  defaults: Record<string, unknown>
+  params_schema: AudioModelParam[]
+}
+export interface AudioJobRequest {
+  board: string
+  node: string | null
+  model: string
+  text: string
+  voice_desc: string
+  count: number
+  seed: number
+  stream_preview: boolean
+  options: Record<string, unknown>
+}
+export interface AudioMeta {
+  duration: number
+  sample_rate: number
+  channels: number
+  seed: number
+  model?: string
+  model_name?: string
+}
+export interface AudioFfmpegInfo {
+  available: boolean
+  path: string
+  version: string
+  hasRubberband: boolean
+  hasSoxr: boolean
+  hasAlimiter: boolean
+  hasLoudnorm: boolean
+  hasPsola: boolean
+}
+export interface AudioEditSession {
+  fileId: string
+  fileName: string
+  sampleRate: number
+  channels: number
+  duration: number
+  originalCodec: string
+  sourceUrl: string
+  ffmpeg: AudioFfmpegInfo
+}
+export interface AudioEditRenderResult {
+  ok: boolean
+  audioUrl: string
+  filename: string
+  duration: number
+  sampleRate: number
+  channels: number
+  elapsedMs: number
+  engineLabel: string
+}
+export interface AudioEditCommitResult {
+  id: string
+  mime: string
+  duration: number
+  sampleRate: number
+  channels: number
+  engineLabel: string
+}
 export interface JobInfo {
-  kind?: 'image' | 'video'
+  kind?: 'image' | 'video' | 'audio'
   id: string; node: string | null; status: 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
   progress: string; error: string | null; result_asset: string | null; model: string
   result_w: number | null; result_h: number | null
+  result_files?: ResultFile[]
+  audio_meta?: AudioMeta | null
   label?: string   // "厂商 · 模型名" of the source that made it
 }
+export interface ResultFile { id: string; mime: string; label: string; w?: number; h?: number }
 export interface UserInfo { id: string; name: string; avatar: string; boards?: number }
 export interface AssetInfo { id: string; w: number; h: number; mime: string }
 
@@ -116,7 +197,7 @@ export const api = {
   deleteBoard: (id: string) => call<{ ok: boolean }>(`/api/boards/${id}`, { method: 'DELETE' }),
   uploadAsset: (file: Blob) => call<AssetInfo>('/api/assets', { method: 'POST', body: file }),
   createJobs: (req: {
-    board: string; node: string; model: string; ratio: string; size: string
+    board: string; node: string | null; model: string; ratio: string; size: string
     prompt: string; refs: string[]; count: number; quality?: string
   }) => call<{ jobs: string[] }>('/api/jobs', json('POST', req)).then(r => r.jobs),
   videoModels: () => call<{ enabled: boolean; models: VideoModel[]; errors: Record<string, string>; locked?: boolean }>('/api/video/models'),
@@ -126,6 +207,18 @@ export const api = {
       sound: String(q.sound), ratio: q.ratio, refer_image: String(q.refer_image), kind: q.kind ?? 'video', quality: q.quality ?? '' })}`),
   videoBalances: () => call<{ enabled: boolean; items: CloudBalance[]; extension?: boolean }>('/api/video/balances'),
   createVideoJobs: (req: VideoJobRequest) => call<{ jobs: string[] }>('/api/video/jobs', json('POST', req)).then(r => r.jobs),
+  audioModels: () => call<{ enabled: boolean; models: AudioModelInfo[]; ffmpeg?: AudioFfmpegInfo | null }>('/api/audio/models'),
+  createAudioJobs: (req: AudioJobRequest) => call<{ jobs: string[] }>('/api/audio/jobs', json('POST', req)).then(r => r.jobs),
+  uploadAudio: (file: Blob, fileName: string) => call<AssetInfo & { file_name: string; duration: number; sample_rate: number; channels: number }>(
+    '/api/audio/upload',
+    { method: 'POST', headers: { 'X-File-Name': encodeURIComponent(fileName) }, body: file },
+  ),
+  audioEditOpen: (assetId: string, fileName?: string) =>
+    call<AudioEditSession>('/api/audio/edit/open', json('POST', { asset_id: assetId, file_name: fileName })),
+  audioEditRender: (payload: Record<string, unknown>, signal?: AbortSignal) =>
+    call<AudioEditRenderResult>('/api/audio/edit/render', { ...json('POST', payload), signal }),
+  audioEditCommit: (payload: Record<string, unknown>) =>
+    call<AudioEditCommitResult>('/api/audio/edit/commit', json('POST', payload)),
   upscale: (asset: string, board: string, size: string) => call<{ jobs: string[]; label: string }>('/api/upscale', json('POST', { asset, board, size })),
   jobs: (ids: string[]) => call<{ jobs: JobInfo[] }>(`/api/jobs?ids=${ids.join(',')}`).then(r => r.jobs),
   cancelJob: (id: string) => call<{ cancelled: boolean }>(`/api/jobs/${id}/cancel`, { method: 'POST' }),

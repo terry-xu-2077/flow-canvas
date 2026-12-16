@@ -1,6 +1,9 @@
 """The video generation card, and the other tests of what goes through the aggregation API besides plain Flow images."""
+from io import BytesIO
+
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from fake_gateway import VIDEO, make_app, png, wait_job, paid_user
 
@@ -48,7 +51,10 @@ def test_frames_and_references(env):
     wait_job(client, mk(refs=[a, b, c])["jobs"][0])
     wait_job(client, mk(refs=[a, b], mode="reference")["jobs"][0])
     one, two, three, ref2 = fake.submitted
-    assert fake.media[one["first_frame"]] == png((20, 40, 90)) and "last_frame" not in one
+    with Image.open(BytesIO(fake.media[one["first_frame"]])) as frame:
+        assert frame.format == "JPEG" and frame.size == (64, 48)
+        assert all(abs(got - expected) <= 2 for got, expected in zip(frame.getpixel((0, 0)), (20, 40, 90)))
+    assert "last_frame" not in one
     assert "last_frame" in two and "<Picture" not in two["prompt"] and "第1张图" in two["prompt"]
     assert len(three["ref_images"]) == 3 and "<Picture 1>" in three["prompt"]
     assert len(ref2["ref_images"]) == 2 and "first_frame" not in ref2

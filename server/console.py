@@ -17,7 +17,7 @@ import tkinter as tk
 import webbrowser
 from datetime import datetime
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 import customtkinter as ctk
 import httpx
@@ -25,7 +25,6 @@ import uvicorn
 
 from .app import create_app
 from . import cleanup
-from .comfy_workflows import UPSCALERS
 from .config import ROOT, SIZE_ORDER, Settings, load_settings
 
 BG, CARD, EDGE = "#242424", "#2d2d2d", "#3a3a3a"
@@ -33,7 +32,7 @@ TEXT, DIM = "#e6e6e6", "#8d8d8d"
 OK, WARN, BAD, ACCENT = "#5fd38d", "#e6b84f", "#ef6a6a", "#7aa7ff"
 
 LOG_LIMIT = 1500
-NOISE = re.compile(r'"(GET|PUT|HEAD) /api/(usage|jobs|boards|assets|me|models|users|health)[^"]*" 200')
+NOISE = re.compile(r'"(GET|PUT|HEAD) /api/(usage|jobs|boards|assets|me|models|audio/models|users|health)[^"]*" 200')
 
 
 SOURCE_TILES = (("flow", "Flow"), ("chatgpt", "ChatGPT"), ("xyq", "小云雀"), ("libtv", "LibTV"), ("lovart", "Lovart"))
@@ -271,9 +270,12 @@ class Console:
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
 
-    # ---- settings window: where each resolution comes from, ComfyUI models, and the main config.json options
-    ROUTES = {"原生出图": ("flow", ""), "SeedVR2（ComfyUI 放大）": ("comfy", "seedvr2"), "PiD（ComfyUI 放大）": ("comfy", "pid"),
-              "关闭": ("off", "")}
+    # ---- settings window: where each resolution comes from, sub-services, and the main config.json options
+    ROUTES = {
+        "原生出图": ("flow", ""),
+        "SeedVR2（本地放大服务）": ("upscale", "seedvr2"),
+        "关闭": ("off", ""),
+    }
     NEED_RESTART = ("port", "user_concurrency", "gateway_url", "gateway_key")
 
     def open_settings(self) -> None:
@@ -281,12 +283,13 @@ class Console:
         win = ctk.CTkToplevel(self.root, fg_color=BG)
         self.set_icon(win)
         win.title("服务器设置")
-        win.geometry("700x760")
+        win.geometry("740x680")
         win.transient(self.root)
         win.after(150, win.focus)
         cfg_path = ROOT / "config.json"
         raw = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
-        cf = raw.get("comfyui") or {}
+        up_raw = raw.get("upscale_service") or {}
+        au_raw = raw.get("audio_service") or {}
         s = self.settings
         font = ("Microsoft YaHei UI", 13)
 
@@ -304,7 +307,7 @@ class Console:
                               segmented_button_selected_hover_color=ACCENT, segmented_button_unselected_color=EDGE,
                               segmented_button_unselected_hover_color="#4a4a4a", text_color="#101418")
         tabs.pack(fill="both", expand=True, padx=16, pady=(14, 0))
-        tg, ta, tf, tx = (tabs.add(n) for n in ("通用", "聚合API", "出图设置", "ComfyUI"))
+        tg, ta, tf, tx = (tabs.add(n) for n in ("通用", "聚合API", "出图设置", "子服务"))
         f2: dict[str, ctk.CTkEntry] = {}
 
         def field(parent, row: int, text: str, key: str, val, width: int, show=None) -> None:
@@ -315,7 +318,7 @@ class Console:
         def note(parent, row: int, text: str) -> None:
             label(parent, text, DIM, 12).grid(row=row, column=0, columnspan=3, sticky="w", padx=10, pady=(2, 8))
 
-        for t in (tg, ta, tf, tx):
+        for t in (tg, ta, tf):
             t.grid_columnconfigure(0, minsize=250)
 
         # --- 通用
@@ -332,80 +335,202 @@ class Console:
 
         # --- 出图设置：画布自己的出图处理（哪些模型出现由聚合API的来源设置决定）
         label(tf, "每个分辨率由谁来出：", TEXT).grid(row=0, column=0, columnspan=3, sticky="w", padx=10, pady=(8, 2))
-        note(tf, 1, "选 SeedVR2 / PiD 时，先出较小的一档，再放大到该分辨率；放大需要在 ComfyUI 页填好地址。关闭某个模型请在聚合API管理页「来源 → Flow → 设置」里填。")
+        note(tf, 1, "选 SeedVR2（本地放大服务）时，先出较小的一档，再由「子服务」页配置的本地 SeedVR2 服务放大。关闭某个模型请在聚合API管理页「来源 → Flow → 设置」里填。")
         back = {v: k for k, v in self.ROUTES.items()}
         route_boxes: dict[str, ctk.CTkOptionMenu] = {}
         for i, size in enumerate(SIZE_ORDER):
             spec = s.resolutions.get(size, {})
             label(tf, size).grid(row=2 + i, column=0, sticky="w", padx=10, pady=5)
-            kind = (spec.get("route", "flow"), spec.get("engine", s.comfy_engine) if spec.get("route") == "comfy" else "")
-            box = ctk.CTkOptionMenu(tf, values=list(self.ROUTES), width=240, fg_color=EDGE, button_color=EDGE, font=font,
+            kind = ("upscale", "seedvr2") if spec.get("route") in ("comfy", "upscale") else (spec.get("route", "flow"), "")
+            box = ctk.CTkOptionMenu(tf, values=list(self.ROUTES), width=260, fg_color=EDGE, button_color=EDGE, font=font,
                                     dropdown_font=font)
             box.set(back.get(kind, "原生出图"))
             box.grid(row=2 + i, column=1, sticky="w", pady=5)
             route_boxes[size] = box
 
-        # --- ComfyUI: address and the model files its enlarge workflows use
-        label(tx, "ComfyUI 地址（放大与以后的编辑、生图、视频、文本增强）").grid(row=0, column=0, columnspan=3, sticky="w", padx=10, pady=(8, 4))
-        url = entry(tx, s.comfy_url, 330)
-        url.configure(placeholder_text="http://127.0.0.1:8188（留空 = 不启用放大）")
-        url.grid(row=1, column=0, columnspan=2, sticky="w", padx=10)
-        status = label(tx, "", DIM, 12)
-        status.grid(row=2, column=0, columnspan=3, sticky="w", padx=10, pady=(2, 10))
-        models: dict[str, list[str]] = {}
+        # --- 子服务：图像放大子服务（SeedVR2）、语音生成子服务
+        sub_scroll = ctk.CTkScrollableFrame(tx, fg_color="transparent")
+        sub_scroll.pack(fill="both", expand=True)
+        sub_scroll.grid_columnconfigure(0, minsize=185)
+        sub_scroll.grid_columnconfigure(1, weight=1)
 
-        def fetch_models(target: str) -> None:
-            names = {"UNETLoader": "unet_name", "VAELoader": "vae_name", "CLIPLoader": "clip_name"}
-            out: dict[str, list[str]] = {}
+        def pick_file(ent: ctk.CTkEntry, title: str, patterns: list[tuple[str, str]]) -> None:
+            init = Path(ent.get().strip()).parent if ent.get().strip() else ROOT
+            p = filedialog.askopenfilename(parent=win, title=title, initialdir=str(init), filetypes=patterns)
+            if p:
+                ent.delete(0, "end")
+                ent.insert(0, p)
+
+        def pick_dir(ent: ctk.CTkEntry, title: str) -> None:
+            init = Path(ent.get().strip()) if ent.get().strip() else ROOT
+            p = filedialog.askdirectory(parent=win, title=title, initialdir=str(init))
+            if p:
+                ent.delete(0, "end")
+                ent.insert(0, p)
+
+        sr = 0
+        # 1) 图像放大服务 (SeedVR2)
+        up_s2 = dict(up_raw.get("seedvr2") or s.upscale_seedvr2 or {})
+        label(sub_scroll, "图像放大服务（SeedVR2 · 独立子服务）", TEXT, 14).grid(row=sr, column=0, columnspan=3, sticky="w", padx=8, pady=(6, 2))
+        sr += 1
+        label(sub_scroll, "服务地址").grid(row=sr, column=0, sticky="w", padx=8, pady=5)
+        up_url_e = entry(sub_scroll, s.upscale_url or up_raw.get("url") or "http://127.0.0.1:8876", 280)
+        up_url_e.configure(placeholder_text="http://127.0.0.1:8876（留空 = 禁用独立放大）")
+        up_url_e.grid(row=sr, column=1, sticky="w", pady=5)
+        up_btns = ctk.CTkFrame(sub_scroll, fg_color="transparent")
+        up_btns.grid(row=sr, column=2, sticky="w", padx=4)
+        up_auto_var = tk.BooleanVar(value=bool(s.upscale_auto_start))
+        up_status = label(sub_scroll, "", DIM, 12)
+
+        def check_upscale(target: str) -> None:
+            if not target:
+                win.after(0, lambda: up_status.configure(text="未填写地址", text_color=DIM))
+                return
             try:
-                with httpx.Client(timeout=6, trust_env=False) as c:
-                    r = c.get(target + "/system_stats")
+                with httpx.Client(timeout=4, trust_env=False) as c:
+                    r = c.get(target + "/health")
                     r.raise_for_status()
-                    ver = r.json().get("system", {}).get("comfyui_version", "?")
-                    for node, field_name in names.items():
-                        info = c.get(f"{target}/object_info/{node}").json()[node]["input"]["required"][field_name][0]
-                        out[field_name] = [v for v in info if isinstance(v, str)]
-                msg, col = f"连接成功（ComfyUI {ver}）", OK
+                    h = r.json()
+                loaded = "已加载显存" if h.get("loaded") else "已就绪（未占显存）"
+                vram = f" · 显存 {h.get('vram_allocated_mb', 0)} MB" if h.get("loaded") else ""
+                miss = []
+                if not h.get("unet_exists"):
+                    miss.append("缺少扩散模型")
+                if not h.get("vae_exists"):
+                    miss.append("缺少VAE")
+                msg = f"运行中 · {loaded}{vram}" + (f" · {' / '.join(miss)}" if miss else "")
+                col = WARN if miss else OK
+            except httpx.ConnectError:
+                msg = "未启动（使用时自动拉起）" if up_auto_var.get() else "未启动"
+                col = DIM
             except Exception as exc:
-                msg, col = f"连接失败：{type(exc).__name__}", BAD
-            models.update(out)
+                msg, col = f"检测异常（{type(exc).__name__}）", WARN
+            win.after(0, lambda: up_status.configure(text=msg, text_color=col))
 
-            def done() -> None:
-                status.configure(text=msg, text_color=col)
-                for fname, box in combos.values():
-                    if models.get(fname):
-                        box.configure(values=models[fname])
-            win.after(0, done)
+        def test_upscale() -> None:
+            up_status.configure(text="检测中…", text_color=DIM)
+            threading.Thread(target=check_upscale, args=(up_url_e.get().strip().rstrip("/"),), daemon=True).start()
 
-        def test() -> None:
-            status.configure(text="连接中…", text_color=DIM)
-            threading.Thread(target=fetch_models, args=(url.get().strip().rstrip("/"),), daemon=True).start()
+        def unload_upscale() -> None:
+            target = up_url_e.get().strip().rstrip("/")
+            if not target:
+                return
+            def work() -> None:
+                try:
+                    with httpx.Client(timeout=10, trust_env=False) as c:
+                        c.post(target + "/v1/models/unload")
+                    check_upscale(target)
+                except Exception as exc:
+                    win.after(0, lambda: up_status.configure(text=f"卸载失败：{type(exc).__name__}", text_color=BAD))
+            threading.Thread(target=work, daemon=True).start()
 
-        ctk.CTkButton(tx, text="测试连接", width=84, height=28, fg_color=EDGE, hover_color="#4a4a4a", command=test).grid(row=1, column=2, padx=8)
-        from .comfy_workflows import DEFAULT_PID, DEFAULT_SEEDVR2
-        combos: dict[str, tuple[str, ctk.CTkComboBox]] = {}
-        spec3 = [("SeedVR2", [("扩散模型", "seedvr2", "unet", "unet_name"), ("VAE", "seedvr2", "vae", "vae_name"),
-                                 ("颜色校正", "seedvr2", "color_correction", "color_correction")]),
-                 ("PiD", [("扩散模型", "pid", "unet", "unet_name"), ("文本编码器", "pid", "clip", "clip_name"),
-                          ("VAE（图片编码）", "pid", "vae", "vae_name")])]
-        cur = {"seedvr2": {**DEFAULT_SEEDVR2, **s.comfy_seedvr2}, "pid": {**DEFAULT_PID, **s.comfy_pid}}
-        r = 3
-        for group, items in spec3:
-            label(tx, group, TEXT, 14).grid(row=r, column=0, columnspan=2, sticky="w", padx=10, pady=(10, 2))
-            r += 1
-            for text, eng, key, field_name in items:
-                label(tx, text).grid(row=r, column=0, sticky="w", padx=10, pady=5)
-                cb = ctk.CTkComboBox(tx, width=400, values=[cur[eng][key]], font=font, dropdown_font=font)
-                cb.set(cur[eng][key])
-                if key == "color_correction":
-                    cb.configure(values=["lab", "wavelet", "adain", "none"], state="readonly")
-                cb.grid(row=r, column=1, columnspan=2, sticky="w", pady=5)
-                combos[f"{eng}.{key}"] = (field_name, cb)
-                r += 1
-        note(tx, r, "点“测试连接”后，下拉里会列出 ComfyUI 里现有的文件。颜色校正：lab 最接近原图，wavelet 保留更多细节，none 不校正。")
+        ctk.CTkButton(up_btns, text="测试连接", width=72, height=28, fg_color=EDGE, hover_color="#4a4a4a", command=test_upscale).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(up_btns, text="卸载显存", width=72, height=28, fg_color=EDGE, hover_color="#4a4a4a", command=unload_upscale).pack(side="left")
+        sr += 1
+        ctk.CTkCheckBox(sub_scroll, text="按需自动拉起并托管", variable=up_auto_var, font=font, text_color=TEXT).grid(row=sr, column=0, sticky="w", padx=8, pady=4)
+        up_status.grid(row=sr, column=1, columnspan=2, sticky="w", pady=4)
+        sr += 1
 
-        if s.comfy_url:
-            threading.Thread(target=fetch_models, args=(s.comfy_url,), daemon=True).start()
+        label(sub_scroll, "空闲自动卸载（分钟）").grid(row=sr, column=0, sticky="w", padx=8, pady=5)
+        up_idle_e = entry(sub_scroll, up_raw.get("idle_unload_minutes", round(s.upscale_idle_unload_minutes, 1)), 90)
+        up_idle_e.grid(row=sr, column=1, sticky="w", pady=5)
+        sr += 1
+
+        label(sub_scroll, "SeedVR2 扩散模型").grid(row=sr, column=0, sticky="w", padx=8, pady=5)
+        up_unet_e = entry(sub_scroll, up_s2.get("unet_path") or up_s2.get("unet") or r"C:\ComfyUI_Codex\ComfyUI\models\diffusion_models\seedvr2_7b_int8_convrot.safetensors", 360)
+        up_unet_e.grid(row=sr, column=1, sticky="w", pady=5)
+        ctk.CTkButton(sub_scroll, text="浏览", width=60, height=28, fg_color=EDGE, hover_color="#4a4a4a",
+                      command=lambda: pick_file(up_unet_e, "选择 SeedVR2 扩散模型", [("Safetensors", "*.safetensors"), ("All", "*.*")])).grid(row=sr, column=2, sticky="w", padx=4)
+        sr += 1
+
+        label(sub_scroll, "SeedVR2 VAE").grid(row=sr, column=0, sticky="w", padx=8, pady=5)
+        up_vae_e = entry(sub_scroll, up_s2.get("vae_path") or up_s2.get("vae") or r"C:\ComfyUI_Codex\ComfyUI\models\vae\seedvr2_ema_vae_fp16.safetensors", 360)
+        up_vae_e.grid(row=sr, column=1, sticky="w", pady=5)
+        ctk.CTkButton(sub_scroll, text="浏览", width=60, height=28, fg_color=EDGE, hover_color="#4a4a4a",
+                      command=lambda: pick_file(up_vae_e, "选择 SeedVR2 VAE", [("Safetensors", "*.safetensors"), ("All", "*.*")])).grid(row=sr, column=2, sticky="w", padx=4)
+        sr += 1
+
+        label(sub_scroll, "颜色校正 / 分块大小").grid(row=sr, column=0, sticky="w", padx=8, pady=5)
+        up_opt_f = ctk.CTkFrame(sub_scroll, fg_color="transparent")
+        up_opt_f.grid(row=sr, column=1, columnspan=2, sticky="w", pady=5)
+        up_cc_box = ctk.CTkComboBox(up_opt_f, width=130, values=["lab", "wavelet", "adain", "none"], state="readonly", font=font, dropdown_font=font)
+        up_cc_box.set(str(up_s2.get("color_correction") or "lab"))
+        up_cc_box.pack(side="left", padx=(0, 12))
+        label(up_opt_f, "Tile:").pack(side="left", padx=(0, 6))
+        up_tile_e = entry(up_opt_f, up_s2.get("tile", 512), 80)
+        up_tile_e.pack(side="left")
+        sr += 1
+
+        # 2) 语音生成服务 (Audio)
+        label(sub_scroll, "语音生成服务（TTS & 剪辑 · 独立子服务）", TEXT, 14).grid(row=sr, column=0, columnspan=3, sticky="w", padx=8, pady=(14, 2))
+        sr += 1
+        label(sub_scroll, "服务地址").grid(row=sr, column=0, sticky="w", padx=8, pady=5)
+        au_url_e = entry(sub_scroll, s.audio_url or "http://127.0.0.1:8875", 280)
+        au_url_e.grid(row=sr, column=1, sticky="w", pady=5)
+        au_btns = ctk.CTkFrame(sub_scroll, fg_color="transparent")
+        au_btns.grid(row=sr, column=2, sticky="w", padx=4)
+        au_auto_var = tk.BooleanVar(value=bool(s.audio_auto_start))
+        au_status = label(sub_scroll, "", DIM, 12)
+
+        def check_audio(target: str) -> None:
+            if not target:
+                win.after(0, lambda: au_status.configure(text="未填写地址", text_color=DIM))
+                return
+            try:
+                with httpx.Client(timeout=4, trust_env=False) as c:
+                    r = c.get(target + "/health")
+                    r.raise_for_status()
+                    h = r.json()
+                n_models = len(h.get("models_installed") or [])
+                loaded = "模型已加载" if h.get("engine_running") else "已就绪（未占显存）"
+                msg, col = f"运行中 · {loaded} · 本地模型 {n_models} 个", OK
+            except httpx.ConnectError:
+                msg = "未启动（使用时自动拉起）" if au_auto_var.get() else "未启动"
+                col = DIM
+            except Exception as exc:
+                msg, col = f"检测异常（{type(exc).__name__}）", WARN
+            win.after(0, lambda: au_status.configure(text=msg, text_color=col))
+
+        def test_audio() -> None:
+            au_status.configure(text="检测中…", text_color=DIM)
+            threading.Thread(target=check_audio, args=(au_url_e.get().strip().rstrip("/"),), daemon=True).start()
+
+        def unload_audio() -> None:
+            target = au_url_e.get().strip().rstrip("/")
+            if not target:
+                return
+            def work() -> None:
+                try:
+                    with httpx.Client(timeout=10, trust_env=False) as c:
+                        c.post(target + "/v1/models/unload")
+                    check_audio(target)
+                except Exception as exc:
+                    win.after(0, lambda: au_status.configure(text=f"卸载失败：{type(exc).__name__}", text_color=BAD))
+            threading.Thread(target=work, daemon=True).start()
+
+        ctk.CTkButton(au_btns, text="测试连接", width=72, height=28, fg_color=EDGE, hover_color="#4a4a4a", command=test_audio).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(au_btns, text="卸载显存", width=72, height=28, fg_color=EDGE, hover_color="#4a4a4a", command=unload_audio).pack(side="left")
+        sr += 1
+        ctk.CTkCheckBox(sub_scroll, text="按需自动拉起并托管", variable=au_auto_var, font=font, text_color=TEXT).grid(row=sr, column=0, sticky="w", padx=8, pady=4)
+        au_status.grid(row=sr, column=1, columnspan=2, sticky="w", pady=4)
+        sr += 1
+
+        label(sub_scroll, "空闲自动卸载（分钟）").grid(row=sr, column=0, sticky="w", padx=8, pady=5)
+        au_idle_e = entry(sub_scroll, au_raw.get("idle_unload_minutes", round(s.audio_idle_unload_minutes, 1)), 90)
+        au_idle_e.grid(row=sr, column=1, sticky="w", pady=5)
+        sr += 1
+
+        label(sub_scroll, "语音模型目录").grid(row=sr, column=0, sticky="w", padx=8, pady=5)
+        au_dir_e = entry(sub_scroll, au_raw.get("models_dir") or s.audio_models_dir or r"C:\Users\ORICO\.yovoice\models", 360)
+        au_dir_e.grid(row=sr, column=1, sticky="w", pady=5)
+        ctk.CTkButton(sub_scroll, text="浏览", width=60, height=28, fg_color=EDGE, hover_color="#4a4a4a",
+                      command=lambda: pick_dir(au_dir_e, "选择语音模型目录")).grid(row=sr, column=2, sticky="w", padx=4)
+        sr += 1
+
+        if up_url_e.get().strip():
+            threading.Thread(target=check_upscale, args=(up_url_e.get().strip().rstrip("/"),), daemon=True).start()
+        if au_url_e.get().strip():
+            threading.Thread(target=check_audio, args=(au_url_e.get().strip().rstrip("/"),), daemon=True).start()
 
         def save() -> None:
             res: dict = {}
@@ -418,9 +543,12 @@ class Console:
                     "user_concurrency": max(1, min(64, int(f2["user_concurrency"].get()))),
                     "max_upload_bytes": max(1, int(float(f2["max_upload_mb"].get()))) * 1048576,
                     "gateway_timeout": max(60.0, float(f2["gateway_timeout"].get()) * 60),
+                    "up_idle_min": max(0.5, float(up_idle_e.get())),
+                    "up_tile": max(128, int(up_tile_e.get())),
+                    "au_idle_min": max(0.5, float(au_idle_e.get())),
                 }
             except ValueError:
-                messagebox.showerror("设置", "端口、并发张数、超时、上传上限都需要是数字", parent=win)
+                messagebox.showerror("设置", "端口、并发张数、超时、分块大小、卸载分钟数和上传上限都需要是数字", parent=win)
                 return
             before = {k: getattr(self.settings, k) for k in self.NEED_RESTART}
             old_keys = ("flow_base_url", "flow_api_key", "max_parallel_jobs", "gpt_base_url", "gpt_api_key", "apis", "use_gateway",
@@ -436,13 +564,32 @@ class Console:
                        max_upload_bytes=vals["max_upload_bytes"], gateway_timeout=vals["gateway_timeout"],
                        gateway_url=f2["gateway_url"].get().strip().rstrip("/"), gateway_key=f2["gateway_key"].get().strip())
             raw.pop("disabled_models", None)   # moved: switched off per source in the aggregation API
-            comfy = dict(cf)
-            comfy["url"] = url.get().strip().rstrip("/")
-            comfy.pop("upscale_engine", None)   # each resolution has its own engine now
-            for eng in ("seedvr2", "pid"):
-                comfy[eng] = {**(cf.get(eng) or {}), **{k.split(".")[1]: box.get().strip() for k, (_f, box) in combos.items()
-                                                        if k.startswith(eng + ".") and box.get().strip()}}
-            raw["comfyui"] = comfy
+
+            up_url_val = up_url_e.get().strip().rstrip("/")
+            au_url_val = au_url_e.get().strip().rstrip("/")
+            raw["upscale_service"] = {
+                **up_raw,
+                "url": up_url_val,
+                "auto_start": bool(up_auto_var.get()),
+                "idle_unload_minutes": vals["up_idle_min"],
+                "timeout": up_raw.get("timeout", 1800),
+                "seedvr2": {
+                    **up_s2,
+                    "unet_path": up_unet_e.get().strip(),
+                    "vae_path": up_vae_e.get().strip(),
+                    "color_correction": up_cc_box.get().strip() or "lab",
+                    "tile": vals["up_tile"],
+                    "steps": int(up_s2.get("steps") or 1),
+                },
+            }
+            raw["audio_service"] = {
+                **au_raw,
+                "url": au_url_val,
+                "auto_start": bool(au_auto_var.get()),
+                "idle_unload_minutes": vals["au_idle_min"],
+                "models_dir": au_dir_e.get().strip(),
+            }
+            raw.pop("comfyui", None)
             raw["resolutions"] = res
             raw.pop("max_count", None)
             raw.pop("disabled_sizes", None)     # superseded by the "关闭" choice
@@ -451,6 +598,18 @@ class Console:
             for f in dataclasses.fields(Settings):
                 if f.name not in ("host", "port", "data_dir"):
                     setattr(self.settings, f.name, getattr(new, f.name))
+
+            def notify_subservices() -> None:
+                for target in (up_url_val, au_url_val):
+                    if not target:
+                        continue
+                    try:
+                        with httpx.Client(timeout=4, trust_env=False) as c:
+                            c.post(target + "/v1/config/reload")
+                    except Exception:
+                        pass
+
+            threading.Thread(target=notify_subservices, daemon=True).start()
             logging.getLogger("uvicorn.error").info("服务器设置已保存")
             win.destroy()
             if any(before[k] != getattr(new, k) for k in self.NEED_RESTART):
@@ -597,8 +756,8 @@ class Console:
             users = db.execute(
                 "SELECT u.id, u.name, u.paid, "
                 " (SELECT COUNT(*) FROM boards b WHERE b.user=u.id) AS boards,"
-                " (SELECT COUNT(*) FROM jobs j WHERE j.user=u.id AND j.status='done' AND j.finished>=?) AS today,"
-                " (SELECT COUNT(*) FROM jobs j WHERE j.user=u.id AND j.status='done') AS total,"
+                " (SELECT COUNT(*) FROM jobs j WHERE j.user=u.id AND (j.status='done' OR j.extra LIKE '%\"flow_done\"%') AND j.finished>=?) AS today,"
+                " (SELECT COUNT(*) FROM jobs j WHERE j.user=u.id AND (j.status='done' OR j.extra LIKE '%\"flow_done\"%')) AS total,"
                 " (SELECT COUNT(*) FROM jobs j WHERE j.user=u.id AND j.status='running') AS running,"
                 " (SELECT COUNT(*) FROM jobs j WHERE j.user=u.id AND j.status='queued') AS queued "
                 "FROM users u ORDER BY running DESC, queued DESC, today DESC, u.name", (midnight,)).fetchall()
@@ -665,11 +824,11 @@ class Console:
                 else:
                     self.stats[k].set("可用", "", OK)
             ctasks = cl.get("tasks") or []
-            run = sum(1 for t in ctasks if t.get("status") == "running")
-            wait = sum(1 for t in ctasks if t.get("status") == "queued")
+            crun = sum(1 for t in ctasks if t.get("status") == "running")
+            cwait = sum(1 for t in ctasks if t.get("status") == "queued")
             midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
             done = sum(1 for t in ctasks if t.get("status") == "done" and (t.get("finished") or 0) >= midnight)
-            self.stats["ctasks"].set(str(done), f"聚合API 里运行 {run} · 排队 {wait}", ACCENT if run + wait else TEXT)
+            self.stats["ctasks"].set(str(done), f"聚合API 里运行 {crun} · 排队 {cwait}", ACCENT if crun + cwait else TEXT)
         elif cl["error"]:
             self.stats["cloud"].set("无法连接", f"{cl['error']} · 聚合API没有启动？", BAD)
             for k in ("ctasks", *(k for k, _ in SOURCE_TILES)):

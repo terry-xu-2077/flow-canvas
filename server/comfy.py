@@ -45,7 +45,7 @@ class ComfyClient:
         try:
             return await self._http.get(self.base + path, **kw)
         except httpx.HTTPError as exc:
-            raise ComfyError(f"无法连接 ComfyUI（{self.base}）：{type(exc).__name__}") from exc
+            raise ComfyError(f"无法连接 ComfyUI（{self.base}），请联系管理员启用 ComfyUI（{type(exc).__name__}）") from exc
 
     async def ping(self) -> dict:
         r = await self._get("/system_stats", timeout=6)
@@ -62,7 +62,7 @@ class ComfyClient:
             r = await self._http.post(self.base + "/upload/image", data={"overwrite": "true", "type": "input"},
                                       files={"image": (filename, data, "application/octet-stream")}, timeout=120)
         except httpx.HTTPError as exc:
-            raise ComfyError(f"无法连接 ComfyUI（{self.base}）：{type(exc).__name__}") from exc
+            raise ComfyError(f"无法连接 ComfyUI（{self.base}），请联系管理员启用 ComfyUI（{type(exc).__name__}）") from exc
         if r.status_code >= 400:
             raise ComfyError(f"上传图片到 ComfyUI 失败 HTTP {r.status_code}")
         info = r.json()
@@ -72,7 +72,7 @@ class ComfyClient:
         try:
             r = await self._http.post(self.base + "/prompt", json={"prompt": prompt, "client_id": self.client_id}, timeout=30)
         except httpx.HTTPError as exc:
-            raise ComfyError(f"无法连接 ComfyUI（{self.base}）：{type(exc).__name__}") from exc
+            raise ComfyError(f"无法连接 ComfyUI（{self.base}），请联系管理员启用 ComfyUI（{type(exc).__name__}）") from exc
         if r.status_code >= 400:
             try:
                 raise ComfyError(_node_errors(r.json()))

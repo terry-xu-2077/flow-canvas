@@ -267,11 +267,12 @@ function hit(s: Shape, x: number, y: number, k: number, tol: number): boolean {
 interface Props {
   markup: Markup
   inPlace?: boolean // saving an already edited card updates it in place
+  whiteboard?: boolean // editing a blank whiteboard card
   onClose: () => void
   onSave: (info: AssetInfo, markup: Markup) => void
 }
 
-export default function MarkupEditor({ markup, inPlace, onClose, onSave }: Props) {
+export default function MarkupEditor({ markup, inPlace, whiteboard, onClose, onSave }: Props) {
   const { base, w, h } = markup
   const k = unit(w, h)
   const full = useMemo(() => ({ x: 0, y: 0, w, h }), [w, h])
@@ -295,7 +296,11 @@ export default function MarkupEditor({ markup, inPlace, onClose, onSave }: Props
   })
   const cropping = tool === 'crop'
   const frame = cropping ? full : crop ?? full
-  const [color, setColor] = useState(() => localStorage.getItem('fc_mk_color') || '#ff3b30')
+  const [color, setColor] = useState(() => {
+    const stored = localStorage.getItem('fc_mk_color')
+    if (whiteboard && (!stored || stored.toLowerCase() === '#ffffff' || stored.toLowerCase() === '#fff')) return '#000000'
+    return stored || '#ff3b30'
+  })
   const [size, setSize] = useState(() => Number(localStorage.getItem('fc_mk_size')) || 6)
   const [blur, setBlur] = useState(() => {
     const stored = Number(localStorage.getItem('fc_mk_blur'))
@@ -696,7 +701,7 @@ export default function MarkupEditor({ markup, inPlace, onClose, onSave }: Props
   return (
     <div className="mk" onPointerDown={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}>
       <div className="mk-bar">
-        <strong>编辑图片</strong>
+        <strong>{whiteboard ? '编辑白板' : '编辑图片'}</strong>
         <div className="mk-tools">
           {TOOLS.map(t => (
             <button key={t.id} className={tool === t.id ? 'on' : ''} aria-pressed={tool === t.id} disabled={saving || (t.id === 'crop' && !ready)}

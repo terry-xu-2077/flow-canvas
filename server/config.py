@@ -41,13 +41,25 @@ class Settings:
     max_count: int = 4            # most images one card may ask for at once
     # How many Flow images one user may have generating at the same time (across all their cards); the rest wait in line.
     user_concurrency: int = 4
-    # Local ComfyUI used for enlarging (and later other jobs). Empty url = not configured.
+    # Local ComfyUI used for enlarging (optional legacy/extension). Empty url = not configured.
     comfy_url: str = ""
     comfy_engine: str = "seedvr2"     # which enlarge workflow: seedvr2 | pid
     comfy_seedvr2: dict = field(default_factory=dict)
     comfy_pid: dict = field(default_factory=dict)
     comfy_timeout: float = 1800.0
     resolutions: dict = field(default_factory=default_resolutions)
+    # Standalone local image upscale service (SeedVR2 INT8 ConvRot, auto-launched when local).
+    upscale_url: str = ""
+    upscale_auto_start: bool = True
+    upscale_timeout: float = 1800.0
+    upscale_idle_unload_minutes: float = 30.0
+    upscale_seedvr2: dict = field(default_factory=dict)
+    # Standalone local audio generation & editing service (auto-launched when local).
+    audio_url: str = "http://127.0.0.1:8875"
+    audio_auto_start: bool = True
+    audio_timeout: float = 600.0
+    audio_idle_unload_minutes: float = 5.0
+    audio_models_dir: str = ""
 
     @property
     def assets_dir(self) -> Path:
@@ -94,5 +106,29 @@ def load_settings(path: Path | None = None) -> Settings:
     if raw.get("data_dir"):
         d = Path(raw["data_dir"])
         s.data_dir = d if d.is_absolute() else ROOT / d
+    au = raw.get("audio_service") or {}
+    if str(au.get("url") or "").strip():
+        s.audio_url = str(au["url"]).strip().rstrip("/")
+    if au.get("auto_start") is not None:
+        s.audio_auto_start = bool(au["auto_start"])
+    if au.get("timeout") is not None:
+        s.audio_timeout = float(au["timeout"])
+    if au.get("idle_unload_minutes") is not None:
+        s.audio_idle_unload_minutes = max(0.5, float(au["idle_unload_minutes"]))
+    if str(au.get("models_dir") or "").strip():
+        s.audio_models_dir = str(au["models_dir"]).strip()
+
+    up = raw.get("upscale_service") or {}
+    if str(up.get("url") or "").strip():
+        s.upscale_url = str(up["url"]).strip().rstrip("/")
+    if up.get("auto_start") is not None:
+        s.upscale_auto_start = bool(up["auto_start"])
+    if up.get("timeout") is not None:
+        s.upscale_timeout = float(up["timeout"])
+    if up.get("idle_unload_minutes") is not None:
+        s.upscale_idle_unload_minutes = max(0.5, float(up["idle_unload_minutes"]))
+    elif up.get("idle_unload_seconds") is not None:
+        s.upscale_idle_unload_minutes = max(0.5, float(up["idle_unload_seconds"]) / 60.0)
+    s.upscale_seedvr2 = dict(up.get("seedvr2") or {})
     s.gateway_url = s.gateway_url.rstrip("/")
     return s

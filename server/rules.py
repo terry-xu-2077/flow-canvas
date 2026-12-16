@@ -9,42 +9,68 @@ from .config import SIZE_ORDER, SIZE_TARGET, Settings
 PICTURE_TAG_RE = re.compile(r"<Picture\s+(\d+)>", re.I)
 
 
+def upscale_backend(settings: Settings, size: str = "", engine: str = "seedvr2") -> str:
+    """Resolve which enlarge backend handles `size`/`engine`: 'upscale' | 'comfy' | ''."""
+    spec = settings.resolutions.get((size or "").upper()) or {}
+    route = spec.get("route")
+    eng = str(engine or spec.get("engine") or settings.comfy_engine or "seedvr2").lower()
+    if route == "upscale":
+        return "upscale" if settings.upscale_url else ("comfy" if settings.comfy_url else "")
+    if route == "comfy":
+        if settings.comfy_url:
+            return "comfy"
+        if settings.upscale_url and eng == "seedvr2":
+            return "upscale"
+        return ""
+    if settings.upscale_url and eng == "seedvr2":
+        return "upscale"
+    if settings.comfy_url:
+        return "comfy"
+    return ""
+
+
 def resolve_size(settings: Settings, supported: list[str], size: str) -> Optional[tuple[str, Optional[int], str]]:
-    """Where a resolution comes from: (size Flow generates, long edge to enlarge to with ComfyUI or None, enlarge
+    """Where a resolution comes from: (size Flow generates, long edge to enlarge to with local upscale/ComfyUI or None, enlarge
     engine), or None when this resolution is switched off / impossible for the model."""
     size = (size or "1K").upper()
     spec = settings.resolutions.get(size) or ({"route": "flow"} if size in supported else {"route": "off"})
     if size in settings.disabled_sizes or spec.get("route") == "off":
         return None
-    if spec.get("route") == "comfy":
-        if not settings.comfy_url or not supported:
+    route = spec.get("route")
+    if route in ("comfy", "upscale"):
+        eng = str(spec.get("engine") or ("seedvr2" if route == "upscale" else settings.comfy_engine))
+        if not supported or not upscale_backend(settings, size, eng):
             return None
         target = int(spec.get("target") or SIZE_TARGET.get(size, 4096))
         base = str(spec.get("base") or "").upper()
         if base not in supported:
-            # only a size Flow itself makes (its 2K stage already enlarges once, so a 2K that ComfyUI takes over is no base) and never native 4K
+            # only a size Flow itself makes (its 2K stage already enlarges once, so a 2K that upscaling takes over is no base) and never native 4K
             smaller = [z for z in ("1K", "2K") if z in supported and SIZE_TARGET[z] < target
                        and (settings.resolutions.get(z) or {"route": "flow"}).get("route", "flow") == "flow"]
             base = smaller[-1] if smaller else supported[0]
-        return base, target, str(spec.get("engine") or settings.comfy_engine)
+        return base, target, eng
     return (size, None, "") if size in supported else None
 
 
 def upscale_options(settings: Settings) -> list[dict]:
-    """The enlarge steps the canvas button can offer: every resolution whose source is a ComfyUI enlarge."""
-    if not settings.comfy_url:
+    """The enlarge steps the canvas button can offer: every resolution whose source is a local/ComfyUI enlarge."""
+    has_any = bool(settings.upscale_url or settings.comfy_url)
+    if not has_any:
         return []
     out = []
     for size in SIZE_ORDER:
         spec = settings.resolutions.get(size) or {}
-        if spec.get("route") == "comfy" and size not in settings.disabled_sizes:
-            out.append({"size": size, "target": int(spec.get("target") or SIZE_TARGET[size]),
-                        "engine": str(spec.get("engine") or settings.comfy_engine)})
-    return out or [{"size": "4K", "target": SIZE_TARGET["4K"], "engine": settings.comfy_engine}]
+        route = spec.get("route")
+        if route in ("comfy", "upscale") and size not in settings.disabled_sizes:
+            eng = str(spec.get("engine") or ("seedvr2" if route == "upscale" else settings.comfy_engine))
+            if upscale_backend(settings, size, eng):
+                out.append({"size": size, "target": int(spec.get("target") or SIZE_TARGET[size]), "engine": eng})
+    return out or [{"size": "4K", "target": SIZE_TARGET["4K"], "engine": "seedvr2" if settings.upscale_url else settings.comfy_engine}]
 
 
 def upscale_info(settings: Settings) -> dict:
-    return {"enabled": bool(settings.comfy_url), "options": upscale_options(settings)}
+    opts = upscale_options(settings)
+    return {"enabled": bool(opts), "options": opts}
 
 
 CLOUD_PROVIDERS = ("xyq", "libtv", "lovart")      # sources that make video too (and whose credits the top bar shows)

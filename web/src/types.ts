@@ -1,5 +1,5 @@
 import type { Node } from '@xyflow/react'
-import type { ModelInfo } from './api'
+import type { ModelInfo, ResultFile } from './api'
 import type { CropRatio } from './imageCrop'
 import type { RefInfo } from './PromptEditor'
 
@@ -41,12 +41,128 @@ export interface VGenData extends Record<string, unknown> {
   notice?: string
 }
 
+export interface RefSnapshot {
+  assetId: string
+  w: number
+  h: number
+  name?: string
+}
+
+export interface ImageGenSpec {
+  kind: 'image'
+  model: string
+  prompt: string
+  ratio: string
+  size: string
+  quality?: string
+  refs: string[]
+  refMetas?: RefSnapshot[]
+  onlyRefs?: boolean
+}
+
+export interface VideoGenSpec {
+  kind: 'video'
+  model: string
+  prompt: string
+  ratio: string
+  resolution: string
+  duration: number
+  sound: boolean
+  mode: 'auto' | 'reference'
+  refs: string[]
+  refMetas?: RefSnapshot[]
+  onlyRefs?: boolean
+}
+
+export interface UpscaleSpec {
+  kind: 'upscale'
+  asset: string
+  size: string
+  originSpec?: ImageGenSpec
+}
+
+export interface AudioGenSpec {
+  kind: 'audio'
+  model: string
+  text: string
+  voiceDesc: string
+  seed: number
+  usedSeed?: number
+  streamPreview: boolean
+  options: Record<string, unknown>
+}
+
+export type CardGenSpec = ImageGenSpec | VideoGenSpec | AudioGenSpec | UpscaleSpec
+
+export interface AudioKeyframe {
+  id: number
+  t: number
+  rampLeft: number
+  rampRight: number
+  ease?: 'smooth' | 'linear' | 'easeIn' | 'easeOut'
+}
+
+export interface AudioTrackCurve {
+  segments: number[]
+  keyframes: AudioKeyframe[]
+}
+
+export interface AudioClip {
+  id: number
+  start: number
+  end: number
+}
+
+export interface AudioEditData {
+  baseAssetId: string
+  clips?: AudioClip[]
+  speedTrack: AudioTrackCurve
+  pitchTrack: AudioTrackCurve
+  autoGain: boolean
+  autoGainMode: 'gentle' | 'standard' | 'strong'
+  toneDetail: number
+}
+
+export interface AGenData extends Record<string, unknown> {
+  text: string
+  voiceDesc: string
+  model: string
+  seed: number
+  streamPreview: boolean
+  count: number
+  modelOptions?: Record<string, Record<string, unknown>>
+  jobs: JobState[]
+  handled: string[]
+  notice?: string
+}
+
+export interface AudioData extends Record<string, unknown> {
+  assetId: string
+  fileName?: string
+  duration?: number
+  sampleRate?: number
+  channels?: number
+  seed?: number
+  text?: string
+  voiceDesc?: string
+  label?: string
+  genSpec?: AudioGenSpec
+  audioEdit?: AudioEditData
+  streamPreview?: boolean
+  pending?: boolean
+  jobId?: string
+  status?: string
+  progress?: string
+  error?: string | null
+}
+
 export interface VideoData extends Record<string, unknown> {
   assetId: string
   w: number // aspect only (the real pixel size is not known)
   h: number
   label?: string // "厂商 · 模型名" that made the video
   prompt?: string
+  genSpec?: VideoGenSpec
   pending?: boolean
   jobId?: string
   status?: string
@@ -107,8 +223,13 @@ export interface ComposeData {
 
 export interface ImageData extends Record<string, unknown> {
   assetId: string
+  resultFiles?: ResultFile[]
+  hiddenResultLayers?: number[]
+  resultBackgroundEnabled?: boolean
+  resultBackgroundColor?: string
   markup?: Markup // assetId is the exported edit, markup is its editable source
   compose?: ComposeData // assetId is the exported composite, compose is its editable layers & masks
+  whiteboard?: boolean // blank canvas card that can be drawn and written on in MarkupEditor
   w: number
   h: number
   prompt?: string
@@ -116,6 +237,8 @@ export interface ImageData extends Record<string, unknown> {
   pending?: boolean
   jobId?: string
   upscale?: boolean // the placeholder belongs to an enlarge job (not to a generation card)
+  upscaleSize?: string // target size ("4K" / "6K") remembered so a failed enlarge card can retry
+  genSpec?: ImageGenSpec | UpscaleSpec // submitted request snapshot (for self-contained retry & recreate)
   label?: string // "厂商 · 模型名" that made the picture
   status?: string
   progress?: string
@@ -134,13 +257,19 @@ export type ImageNodeType = Node<ImageData, 'image'>
 export type RefsetNodeType = Node<RefsetData, 'refset'>
 export type VGenNodeType = Node<VGenData, 'vgen'>
 export type VideoNodeType = Node<VideoData, 'video'>
-export type CanvasNode = GenNodeType | ImageNodeType | RefsetNodeType | VGenNodeType | VideoNodeType
+export type AGenNodeType = Node<AGenData, 'agen'>
+export type AudioNodeType = Node<AudioData, 'audio'>
+export type CanvasNode = GenNodeType | ImageNodeType | RefsetNodeType | VGenNodeType | VideoNodeType | AGenNodeType | AudioNodeType
 
 export const GEN_WIDTH = 480
 export const GEN_HEIGHT = 280
+export const AGEN_WIDTH = 480
+export const AGEN_HEIGHT = 340
 export const IMAGE_WIDTH = 280
 export const REFSET_WIDTH = 420
 export const VIDEO_WIDTH = 480
+export const AUDIO_WIDTH = 420
+export const AUDIO_HEIGHT = 180
 
 export interface CanvasActions {
   submitting: ReadonlySet<string>   // cards whose 生成 request is still on its way (a second click does nothing)
@@ -151,9 +280,15 @@ export interface CanvasActions {
   dissolve: (id: string) => void
   generate: (id: string) => void
   generateVideo: (id: string) => void
+  generateAudio: (id: string) => void
+  retryNode: (id: string) => void
+  cancelNode: (id: string) => void
+  recreateFrom: (id: string) => void
   cancelJobs: (id: string) => void
   duplicate: (id: string) => void
   continueFrom: (imageIds: string[]) => void
+  editImage: (id: string) => void
+  editAudio: (id: string) => void
   preview: (assetId: string) => void
   refCount: (genId: string) => number
   refsOf: (genId: string) => (RefInfo | undefined)[]
