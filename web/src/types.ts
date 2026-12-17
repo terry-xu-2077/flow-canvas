@@ -269,7 +269,7 @@ export const IMAGE_WIDTH = 280
 export const REFSET_WIDTH = 420
 export const VIDEO_WIDTH = 480
 export const AUDIO_WIDTH = 420
-export const AUDIO_HEIGHT = 180
+export const AUDIO_HEIGHT = 175
 
 export interface CanvasActions {
   submitting: ReadonlySet<string>   // cards whose 生成 request is still on its way (a second click does nothing)

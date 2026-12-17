@@ -482,7 +482,13 @@ class Console:
                     r.raise_for_status()
                     h = r.json()
                 n_models = len(h.get("models_installed") or [])
-                loaded = "模型已加载" if h.get("engine_running") else "已就绪（未占显存）"
+                loaded_models = h.get("loaded_models") or []
+                if loaded_models:
+                    loaded = f"模型已加载（{', '.join(loaded_models)}）"
+                elif h.get("engine_running"):
+                    loaded = "引擎待机中（模型未加载）"
+                else:
+                    loaded = "已就绪（未占显存）"
                 msg, col = f"运行中 · {loaded} · 本地模型 {n_models} 个", OK
             except httpx.ConnectError:
                 msg = "未启动（使用时自动拉起）" if au_auto_var.get() else "未启动"

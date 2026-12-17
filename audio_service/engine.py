@@ -165,6 +165,7 @@ class EngineManager:
         self._proc_lock = asyncio.Lock()
         self._in_flight = 0
         self._last_activity = time.monotonic()
+        self._watchdog_interval = 15.0
         self._watchdog_task: Optional[asyncio.Task[None]] = None
         self._client: Optional[httpx.AsyncClient] = None
         self._stopping = False
@@ -228,27 +229,24 @@ class EngineManager:
             self._watchdog_task = asyncio.create_task(self._idle_watchdog())
 
     async def _idle_watchdog(self) -> None:
-        """Safety net: after idle_unload_ms + 15s, ensure no model stays loaded (and recycle engine if needed)."""
+        """Stop the audiocpp_server subprocess after idle_unload_ms of inactivity."""
         while not self._stopping:
-            await asyncio.sleep(30)
+            await asyncio.sleep(self._watchdog_interval)
             if self._stopping or self._proc is None or self._proc.poll() is not None:
                 continue
             if self._in_flight > 0:
                 continue
             idle_sec = time.monotonic() - self._last_activity
-            threshold = max(30.0, self.settings.idle_unload_ms / 1000.0 + 15.0)
+            threshold = max(0.0, self.settings.idle_unload_ms / 1000.0)
             if idle_sec < threshold:
                 continue
-            try:
-                r = await self._http().get("/v1/models", timeout=3.0)
-                if r.status_code == 200:
-                    loaded = [m for m in (r.json().get("data") or []) if m.get("loaded")]
-                    if not loaded:
-                        continue
-            except Exception:
-                pass
             async with self._proc_lock:
-                if self._in_flight == 0 and (time.monotonic() - self._last_activity) >= threshold:
+                if (
+                    self._proc is not None
+                    and self._proc.poll() is None
+                    and self._in_flight == 0
+                    and (time.monotonic() - self._last_activity) >= threshold
+                ):
                     self._stop_engine_sync()
 
     def _stop_engine_sync(self) -> None:
@@ -295,6 +293,7 @@ class EngineManager:
             }
             if os.name == "nt":
                 kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            self._last_activity = time.monotonic()
             self._proc = subprocess.Popen(
                 [str(engine_bin), "--config", str(cfg_path), "--no-ui"],
                 **kwargs,

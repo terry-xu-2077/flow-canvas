@@ -1,8 +1,9 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Handle, NodeResizer, Position, type NodeProps } from '@xyflow/react'
 import { api, assetUrl, downloadUrl, type AudioModelInfo, type AudioModelParam } from './api'
 import { useCanvas } from './CanvasContext'
+import { copyPlainText } from './clipboard'
 import { AudioIcon, ExpandIcon, RetryIcon, SparkleIcon, WaveIcon } from './icons'
 import type { AGenNodeType, AudioNodeType } from './types'
 
@@ -492,27 +493,57 @@ export const AudioGenNode = memo(function AudioGenNode({ id, data, selected }: N
   )
 })
 
+interface LiveHandoff {
+  getPosition: () => number
+  stop: () => void
+}
+
 /** Plays live incoming PCM16 chunks over Web Audio while an audio job with streamPreview is running. */
 function useLivePcmPreview(jobId: string | undefined, enabled: boolean) {
   const [muted, setMuted] = useState(false)
   const mutedRef = useRef(false)
   mutedRef.current = muted
+  const ctxRef = useRef<AudioContext | null>(null)
+  const firstStartRef = useRef<number | null>(null)
+  const nextTimeRef = useRef(0)
+
+  const stop = useCallback(() => {
+    const ctx = ctxRef.current
+    ctxRef.current = null
+    firstStartRef.current = null
+    nextTimeRef.current = 0
+    if (ctx) void ctx.close().catch(() => {})
+  }, [])
+
+  const getPosition = useCallback(() => {
+    const ctx = ctxRef.current
+    const first = firstStartRef.current
+    if (!ctx || first === null) return 0
+    const end = Math.max(0, nextTimeRef.current - first)
+    return Math.max(0, Math.min(end, ctx.currentTime - first))
+  }, [])
+
+  const hasAudio = useCallback(() => (
+    !mutedRef.current && ctxRef.current !== null && firstStartRef.current !== null
+  ), [])
+
+  useEffect(() => () => stop(), [jobId, stop])
 
   useEffect(() => {
     if (!enabled || !jobId) return
     let closed = false
-    let ctx: AudioContext | null = null
-    let nextTime = 0
     const es = new EventSource(`/api/audio/jobs/${encodeURIComponent(jobId)}/stream`)
 
     const ensureCtx = (sr: number) => {
-      if (!ctx) {
+      if (!ctxRef.current) {
         const AC = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-        ctx = new AC({ sampleRate: sr || 24000 })
-        nextTime = ctx.currentTime + 0.04
+        const ctx = new AC({ sampleRate: sr || 24000 })
+        ctxRef.current = ctx
+        firstStartRef.current = null
+        nextTimeRef.current = ctx.currentTime + 0.04
       }
-      if (ctx.state === 'suspended') void ctx.resume()
-      return ctx
+      if (ctxRef.current.state === 'suspended') void ctxRef.current.resume()
+      return ctxRef.current
     }
 
     es.addEventListener('chunk', (ev: MessageEvent) => {
@@ -537,9 +568,10 @@ function useLivePcmPreview(jobId: string | undefined, enabled: boolean) {
         const src = ac.createBufferSource()
         src.buffer = buf
         src.connect(ac.destination)
-        const startAt = Math.max(ac.currentTime + 0.01, nextTime)
+        const startAt = Math.max(ac.currentTime + 0.01, nextTimeRef.current)
+        if (firstStartRef.current === null) firstStartRef.current = startAt
         src.start(startAt)
-        nextTime = startAt + buf.duration
+        nextTimeRef.current = startAt + buf.duration
       } catch { /* ignore malformed chunk */ }
     })
 
@@ -549,19 +581,32 @@ function useLivePcmPreview(jobId: string | undefined, enabled: boolean) {
     return () => {
       closed = true
       es.close()
-      if (ctx) void ctx.close().catch(() => {})
     }
   }, [jobId, enabled])
 
-  return { muted, toggleMute: () => setMuted(m => !m) }
+  return { muted, toggleMute: () => setMuted(m => !m), getPosition, hasAudio, stop }
 }
 
 export const AudioNode = memo(function AudioNode({ id, data, selected }: NodeProps<AudioNodeType>) {
   const canvas = useCanvas()
   const streamActive = !!(data.pending && data.streamPreview && data.status === 'running')
-  const { muted, toggleMute } = useLivePcmPreview(data.jobId, streamActive)
+  const live = useLivePcmPreview(data.jobId, streamActive)
+  const wasStreamingRef = useRef(false)
+  const handoffRef = useRef<LiveHandoff | null>(null)
+
+  useEffect(() => {
+    if (data.pending && (data.status === 'failed' || !data.streamPreview)) {
+      wasStreamingRef.current = false
+      live.stop()
+    }
+  }, [data.pending, data.status, data.streamPreview, live.stop])
 
   if (data.pending) {
+    if (streamActive && !live.muted) {
+      wasStreamingRef.current = true
+    } else if (live.muted) {
+      wasStreamingRef.current = false
+    }
     const failed = data.status === 'failed'
     const retrying = canvas.submitting.has(id)
     return (
@@ -575,8 +620,8 @@ export const AudioNode = memo(function AudioNode({ id, data, selected }: NodePro
             {!failed && (
               <div className="audio-pending-actions">
                 {streamActive && (
-                  <button className="dl nodrag" onClick={e => { e.stopPropagation(); toggleMute() }}>
-                    {muted ? '取消静音' : '试听中 · 静音'}
+                  <button className="dl nodrag" onClick={e => { e.stopPropagation(); live.toggleMute() }}>
+                    {live.muted ? '取消静音' : '试听中 · 静音'}
                   </button>
                 )}
                 <button
@@ -610,43 +655,243 @@ export const AudioNode = memo(function AudioNode({ id, data, selected }: NodePro
     )
   }
 
+  if (wasStreamingRef.current && data.assetId) {
+    wasStreamingRef.current = false
+    if (live.hasAudio()) {
+      handoffRef.current = { getPosition: live.getPosition, stop: live.stop }
+    } else {
+      live.stop()
+    }
+  }
+
   const durStr = fmtAudioDuration(data.duration)
   const edited = !!data.audioEdit
 
   return (
     <>
-    <NodeResizer minWidth={300} minHeight={140} isVisible={selected} lineClassName="rz-line" handleClassName="rz-handle" />
-    <div className={`card image audio-card${selected ? ' selected' : ''}`}>
-      <Handle type="target" position={Position.Left} />
-      <div className="audio-card-head">
-        <span className="audio-title">
-          <AudioIcon className="ico-image" />
-          <span>{data.label || (edited ? '已编辑音频' : '语音')}</span>
-          {edited && <span className="audio-badge edited">已编辑</span>}
-        </span>
-        <span className="audio-badges">
-          {durStr && <span className="audio-badge">{durStr}</span>}
-          {typeof data.seed === 'number' && data.seed >= 0 && (
-            <span className="audio-badge" title="本次实际使用的随机种子">种子 {data.seed}</span>
-          )}
-        </span>
-      </div>
-
-      {data.text && <div className="audio-snippet" title={data.text}>{data.text}</div>}
-
-      <audio className="nodrag nowheel nopan audio-el" src={assetUrl(data.assetId)} controls preload="metadata" />
-
-      <div className="audio-foot nodrag nopan">
-        <button className="dl nodrag nopan primary-lite" onClick={() => canvas.editAudio(id)} title="打开配音变速变调工作台（PR 时间重映射）">
-          <WaveIcon /> {edited ? '再次编辑' : '编辑音频'}
-        </button>
-        {data.genSpec && (
-          <button className="dl nodrag nopan" onClick={() => canvas.recreateFrom(id)} title="在附近新建一张相同参数的音频生成卡片">生成同款</button>
-        )}
-        <a className="dl nodrag nopan" href={downloadUrl(data.assetId)} title="下载音频">下载</a>
-      </div>
-      <Handle type="source" position={Position.Right} />
-    </div>
+    <NodeResizer minWidth={300} minHeight={160} isVisible={selected} lineClassName="rz-line" handleClassName="rz-handle" />
+    <AudioResultCard data={data} selected={!!selected} durStr={durStr} edited={edited} handoff={handoffRef.current} />
     </>
   )
 })
+
+const VIZ_BARS: { track: number; tone?: 'soft' | 'dim' }[] = [
+  { track: 24, tone: 'soft' },
+  { track: 46 },
+  { track: 72 },
+  { track: 44 },
+  { track: 56 },
+  { track: 40 },
+  { track: 20, tone: 'dim' },
+]
+
+function fmtClock(sec: number) {
+  const s = Math.max(0, Math.floor(sec || 0))
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+}
+
+function PopCopyBtn({ text, title, copied, onCopied }: { text: string; title: string; copied: boolean; onCopied: () => void }) {
+  return (
+    <button
+      className={`ac-copy-btn${copied ? ' done' : ''}`} type="button" title={copied ? '已复制' : title}
+      onClick={() => { if (copyPlainText(text)) onCopied() }}
+    >
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        {copied ? <path d="M5 12.5l4.5 4.5L19 7.5" /> : <><rect x="9" y="9" width="12" height="12" rx="2.5" /><path d="M5 15V6.5A2.5 2.5 0 0 1 7.5 4H15" /></>}
+      </svg>
+    </button>
+  )
+}
+
+function AudioResultCard({ data, selected, durStr, edited, handoff }: {
+  data: AudioNodeType['data']; selected: boolean; durStr: string; edited: boolean; handoff?: LiveHandoff | null
+}) {
+  const cardRef = useRef<HTMLDivElement>(null)
+  const audioRef = useRef<HTMLAudioElement>(null)
+  const trackRef = useRef<HTMLDivElement>(null)
+  const [playing, setPlaying] = useState(() => !!handoff)
+  const handoffStateRef = useRef<'idle' | 'seeking' | 'done'>(handoff ? 'idle' : 'done')
+  const [cur, setCur] = useState(() => (handoff ? handoff.getPosition() : 0))
+  const [dur, setDur] = useState(data.duration || 0)
+  const [infoOpen, setInfoOpen] = useState(false)
+  const [copiedKey, setCopiedKey] = useState<'seed' | 'text' | 'desc' | null>(null)
+  const copyTimerRef = useRef<number | null>(null)
+  const dragging = useRef(false)
+  const markCopied = (k: 'seed' | 'text' | 'desc') => {
+    setCopiedKey(k)
+    if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current)
+    copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1400)
+  }
+
+  useEffect(() => { if (!selected) setInfoOpen(false) }, [selected])
+  useEffect(() => {
+    if (!infoOpen) return
+    const onDown = (e: PointerEvent) => {
+      if (cardRef.current && !cardRef.current.contains(e.target as Node)) setInfoOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setInfoOpen(false)
+    }
+    window.addEventListener('pointerdown', onDown, true)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [infoOpen])
+  useEffect(() => { setDur(data.duration || 0) }, [data.duration, data.assetId])
+  useEffect(() => {
+    if (!handoff || handoffStateRef.current === 'done') return
+    const id = window.setInterval(() => {
+      if (handoffStateRef.current === 'done') { window.clearInterval(id); return }
+      setCur(handoff.getPosition())
+    }, 150)
+    return () => window.clearInterval(id)
+  }, [handoff])
+
+  const cancelHandoff = () => {
+    if (handoff && handoffStateRef.current !== 'done') {
+      handoffStateRef.current = 'done'
+      handoff.stop()
+      setPlaying(false)
+    }
+  }
+  const tryHandoff = (a: HTMLAudioElement) => {
+    if (!handoff || handoffStateRef.current !== 'idle') return
+    const pos = handoff.getPosition()
+    const total = Number.isFinite(a.duration) ? a.duration : (data.duration || 0)
+    if (total > 0 && pos >= total - 0.15) {
+      handoffStateRef.current = 'done'
+      handoff.stop()
+      setPlaying(false)
+      return
+    }
+    const maxSeek = a.seekable.length > 0 ? a.seekable.end(a.seekable.length - 1) : 0
+    if (maxSeek < pos) return
+    handoffStateRef.current = 'seeking'
+    a.currentTime = pos
+    setCur(pos)
+  }
+  const toggle = () => {
+    cancelHandoff()
+    const a = audioRef.current
+    if (!a) return
+    if (a.paused) void a.play().catch(() => {})
+    else a.pause()
+  }
+  const seekAt = (clientX: number) => {
+    cancelHandoff()
+    const a = audioRef.current
+    const r = trackRef.current?.getBoundingClientRect()
+    const total = dur || a?.duration || 0
+    if (!a || !r || !total) return
+    const t = Math.max(0, Math.min(1, (clientX - r.left) / r.width)) * total
+    a.currentTime = t
+    setCur(t)
+  }
+  const pct = dur ? Math.max(0, Math.min(100, (cur / dur) * 100)) : 0
+  const hasSeed = typeof data.seed === 'number' && data.seed >= 0
+  const modelName = data.genSpec?.model ? (data.label || data.genSpec.model) : (data.label || (edited ? '已编辑音频' : '语音'))
+  const previewText = (data.text || data.voiceDesc || '').trim()
+
+  return (
+    <div ref={cardRef} className={`card image audio-card audio-card-v2${selected ? ' selected' : ''}${playing ? ' is-playing' : ''}`}>
+      <Handle type="target" position={Position.Left} />
+      <audio
+        ref={audioRef} src={assetUrl(data.assetId)} preload="auto"
+        onPlay={() => setPlaying(true)}
+        onPause={() => { if (handoffStateRef.current === 'done') setPlaying(false) }}
+        onEnded={() => { setPlaying(false); setCur(0) }}
+        onTimeUpdate={e => { if (!dragging.current && handoffStateRef.current === 'done') setCur(e.currentTarget.currentTime) }}
+        onLoadedMetadata={e => {
+          if (Number.isFinite(e.currentTarget.duration)) setDur(e.currentTarget.duration)
+          tryHandoff(e.currentTarget)
+        }}
+        onProgress={e => tryHandoff(e.currentTarget)}
+        onCanPlay={e => tryHandoff(e.currentTarget)}
+        onCanPlayThrough={e => tryHandoff(e.currentTarget)}
+        onSeeked={e => {
+          if (!handoff || handoffStateRef.current !== 'seeking') return
+          handoffStateRef.current = 'done'
+          void e.currentTarget.play().then(() => handoff.stop()).catch(() => {
+            handoff.stop()
+            setPlaying(false)
+          })
+        }}
+      />
+      <div className="ac-head">
+        <span className="ac-title" title={modelName}><AudioIcon className="ac-title-ico" />{modelName}{edited && <span className="audio-badge edited">已编辑</span>}</span>
+        <button
+          className={`ac-info-btn nodrag nopan${infoOpen ? ' on' : ''}`} type="button" title="查看种子与生成参数"
+          onClick={e => { e.stopPropagation(); setInfoOpen(o => !o) }}
+        >!</button>
+      </div>
+
+      <div className="ac-center nodrag nopan" onClick={toggle} title={playing ? '暂停' : '播放'}>
+        <div className="ac-viz" aria-hidden="true">
+          {VIZ_BARS.map((b, i) => (
+            <div key={i} className={`ac-bar${b.tone ? ' ' + b.tone : ''}`} style={{ '--track-h': `${b.track}px` } as React.CSSProperties} />
+          ))}
+        </div>
+        {previewText && <div className="ac-text">{previewText}</div>}
+      </div>
+
+      <div className="ac-player nodrag nopan nowheel">
+        <div className="ac-track-row">
+          <button className="ac-play-btn" type="button" aria-label={playing ? '暂停' : '播放'} onClick={toggle}>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
+              {playing ? <><rect x="5" y="4" width="5" height="16" rx="1.2" /><rect x="14" y="4" width="5" height="16" rx="1.2" /></> : <polygon points="6,4 20,12 6,20" />}
+            </svg>
+          </button>
+          <div
+            ref={trackRef} className="ac-scrub-wrap" role="slider" aria-label="播放进度"
+            onPointerDown={e => { dragging.current = true; e.currentTarget.setPointerCapture(e.pointerId); seekAt(e.clientX) }}
+            onPointerMove={e => { if (dragging.current) seekAt(e.clientX) }}
+            onPointerUp={() => { dragging.current = false }} onPointerCancel={() => { dragging.current = false }}
+          >
+            <div className="ac-scrub-bg">
+              <div className="ac-scrub-fill" style={{ width: `${pct}%` }} />
+              <div className="ac-scrub-thumb" style={{ left: `${pct}%` }} />
+            </div>
+          </div>
+        </div>
+        <div className="ac-times"><span>{fmtClock(cur)}</span><span>{fmtClock(dur)}</span></div>
+      </div>
+
+      {infoOpen && (
+        <div className="ac-info-pop nodrag nopan nowheel" onClick={e => e.stopPropagation()} onDoubleClick={e => e.stopPropagation()}>
+          <div className="ac-pop-head"><span>生成参数</span><span className="ac-pop-sub">{durStr}{data.sampleRate ? ` · ${Math.round(data.sampleRate / 1000)} kHz` : ''}</span></div>
+          <div className="ac-pop-row"><span className="ac-pop-lbl">模型</span><span className="ac-pop-val">{modelName}</span></div>
+          {hasSeed && (
+            <div className="ac-pop-row">
+              <span className="ac-pop-lbl">随机种子</span>
+              <span className="ac-pop-seed">
+                <span className="ac-pop-seedval">{data.seed}</span>
+                <PopCopyBtn text={String(data.seed)} title="复制种子" copied={copiedKey === 'seed'} onCopied={() => markCopied('seed')} />
+              </span>
+            </div>
+          )}
+          {data.text && (
+            <div className="ac-pop-block">
+              <div className="ac-pop-block-head">
+                <span className="ac-pop-lbl">语音文本</span>
+                <PopCopyBtn text={data.text} title="复制语音文本" copied={copiedKey === 'text'} onCopied={() => markCopied('text')} />
+              </div>
+              <div className="ac-pop-text">{data.text}</div>
+            </div>
+          )}
+          {data.voiceDesc && (
+            <div className="ac-pop-block">
+              <div className="ac-pop-block-head">
+                <span className="ac-pop-lbl">声音描述</span>
+                <PopCopyBtn text={data.voiceDesc} title="复制声音描述" copied={copiedKey === 'desc'} onCopied={() => markCopied('desc')} />
+              </div>
+              <div className="ac-pop-text">{data.voiceDesc}</div>
+            </div>
+          )}
+        </div>
+      )}
+      <Handle type="source" position={Position.Right} />
+    </div>
+  )
+}

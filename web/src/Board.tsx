@@ -7,7 +7,7 @@ import {
 import '@xyflow/react/dist/style.css'
 import { api, assetUrl, downloadUrl, type JobInfo, type ModelInfo, type UpscaleInfo, type UpscaleOption } from './api'
 import { CanvasContext } from './CanvasContext'
-import { copyAssetImage, imageFromHtml, recallCopied, rememberCopied } from './clipboard'
+import { canWriteSystemImageClipboard, clipNonceFromHtml, copyAssetImage, imageFromHtml, isClipHelpDismissed, markCopiedSystem, recallCopiedClip, rememberCopied, type CopiedImage } from './clipboard'
 import { AudioIcon, BananaIcon, BrandMark, CollectionIcon, CopyIcon, DownloadIcon, ImageIcon, LayersIcon, MarkIcon, SparkleIcon, TrashIcon, VideoIcon, WaveIcon, WhiteboardIcon } from './icons'
 import MarkupEditor from './MarkupEditor'
 import ComposeEditor from './ComposeEditor'
@@ -21,6 +21,7 @@ import CloudBadge from './CloudBadge'
 import { UserMenu } from './UserMenu'
 import { Library } from './Library'
 import { ContextMenu, type ContextMenuItem } from './board/ContextMenu'
+import { ClipboardHelpModal } from './board/ClipboardHelpModal'
 import { LayersPanel } from './board/LayersPanel'
 import { flowResultLayers, snapshotFlowLayers } from './board/flowLayers'
 import {
@@ -83,6 +84,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
   const [loadError, setLoadError] = useState('')
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'error' | 'conflict'>('saved')
   const [previewId, setPreviewId] = useState<string | null>(null)
+  const [clipHelpOpen, setClipHelpOpen] = useState(false)
   const [audioEditId, setAudioEditId] = useState<string | null>(null)
   const [busyUploads, setBusyUploads] = useState(0)
   const [layersOpen, setLayersOpen] = useState(false)
@@ -127,6 +129,8 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
       const loadedNodes = ((d.nodes || []) as CanvasNode[]).map(n => {
         const width = n.width ?? (n.type === 'image' ? IMAGE_WIDTH : n.type === 'video' ? VIDEO_WIDTH : n.type === 'audio' ? AUDIO_WIDTH : n.type === 'agen' ? AGEN_WIDTH : n.type === 'refset' ? REFSET_WIDTH : GEN_WIDTH)
         const height = n.height ?? (n.type === 'image' || n.type === 'video' ? Math.round((width * n.data.h) / n.data.w) : n.type === 'audio' ? AUDIO_HEIGHT : n.type === 'agen' ? AGEN_HEIGHT : n.type === 'refset' ? 220 : GEN_HEIGHT)
+        // audio result cards still at an old default height (180 before the redesign, 250 after it) get the current one
+        if (n.type === 'audio' && (height === 180 || height === 250)) return { ...n, width, height: AUDIO_HEIGHT } as CanvasNode
         // image cards that grew huge (older enlarge results) are brought back to a size that can be grabbed
         if (n.type === 'image' && width > 1000 && n.data.w && n.data.h) {
           return { ...n, width: MAX_CARD_WIDTH, height: Math.round((MAX_CARD_WIDTH * n.data.h) / n.data.w) } as CanvasNode
@@ -398,27 +402,40 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     }))
   }, [setNodes, setEdges])
 
-  // Copy generation cards: same settings and prompt, no results, and the same reference lines (the new card is
-  // wired to the same images/collections, with the same <Picture N> numbering). `at` gives the new positions;
-  // without it the copy goes into free space next to the original.
+  // Copy cards: generation cards keep settings/prompt and incoming reference lines (no jobs); result cards keep their asset & metadata.
+  // `at` gives the new positions; without it the copy goes into free space next to the original.
   const cloneGens = useCallback((ids: string[], at?: Record<string, { x: number; y: number }>, keepSelection = false) => {
-    const src = nodesRef.current.filter((n): n is GenNodeType | AGenNodeType => (n.type === 'gen' || n.type === 'agen') && ids.includes(n.id))
+    const src = nodesRef.current.filter((n): n is GenNodeType | AGenNodeType | VGenNodeType | ImageNodeType | VideoNodeType | AudioNodeType => {
+      if (!ids.includes(n.id)) return false
+      if (n.type === 'gen' || n.type === 'agen' || n.type === 'vgen') return true
+      if (n.type === 'image' || n.type === 'video' || n.type === 'audio') return !n.data.pending
+      return false
+    })
     const made: Record<string, string> = {} // original id -> copy id
     if (!src.length) return made
     const placed: CanvasNode[] = []
-    const copies: (GenNodeType | AGenNodeType)[] = []
+    const copies: CanvasNode[] = []
     const edges: Edge[] = []
     for (const o of src) {
       const b = nodeBox(o)
       const pos = at?.[o.id] ?? findFree([...nodesRef.current, ...placed], o.position.x + b.w + 40, o.position.y, b.w, b.h)
-      let copy: GenNodeType | AGenNodeType
+      let copy: CanvasNode
       if (o.type === 'agen') {
         const { text, voiceDesc, model, seed, streamPreview, count, modelOptions } = o.data
         copy = {
           id: uid('a'), type: 'agen', position: pos, width: o.width ?? b.w, height: o.height ?? b.h, selected: !keepSelection,
           data: { text, voiceDesc, model, seed, streamPreview, count, modelOptions: modelOptions ? structuredClone(modelOptions) : undefined, jobs: [], handled: [] },
         }
-      } else {
+      } else if (o.type === 'vgen') {
+        const { prompt, model, ratio, resolution, duration, sound, mode, count, refIds, onlyRefs } = o.data
+        copy = {
+          id: uid('v'), type: 'vgen', position: pos, width: o.width ?? b.w, height: o.height ?? b.h, selected: !keepSelection,
+          data: { prompt, model, ratio, resolution, duration, sound, mode, count, jobs: [], handled: [], refIds: refIds ? [...refIds] : undefined, onlyRefs },
+        }
+        for (const e of edgesRef.current) {
+          if (e.target === o.id && e.className !== 'out') edges.push({ ...edgeBase, id: uid('e'), source: e.source, target: copy.id } as Edge)
+        }
+      } else if (o.type === 'gen') {
         const { prompt, model, ratio, size, quality, count, refIds, onlyRefs } = o.data
         copy = {
           id: uid('g'), type: 'gen', position: pos, width: o.width ?? b.w, height: o.height ?? b.h, selected: !keepSelection,
@@ -426,6 +443,37 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
         }
         for (const e of edgesRef.current) {
           if (e.target === o.id && e.className !== 'out') edges.push({ ...edgeBase, id: uid('e'), source: e.source, target: copy.id } as Edge)
+        }
+      } else if (o.type === 'image') {
+        const d = o.data
+        copy = {
+          id: uid('i'), type: 'image', position: pos, width: o.width ?? b.w, height: o.height ?? b.h, selected: !keepSelection,
+          data: {
+            assetId: d.assetId, w: d.w, h: d.h, prompt: d.prompt, label: d.label, whiteboard: d.whiteboard,
+            resultBackgroundEnabled: d.resultBackgroundEnabled, resultBackgroundColor: d.resultBackgroundColor,
+            resultFiles: d.resultFiles ? structuredClone(d.resultFiles) : undefined,
+            hiddenResultLayers: d.hiddenResultLayers ? [...d.hiddenResultLayers] : undefined,
+            markup: d.markup ? structuredClone(d.markup) : undefined,
+            compose: d.compose ? structuredClone(d.compose) : undefined,
+            genSpec: d.genSpec ? structuredClone(d.genSpec) : undefined,
+          },
+        }
+      } else if (o.type === 'video') {
+        const d = o.data
+        copy = {
+          id: uid('vid'), type: 'video', position: pos, width: o.width ?? b.w, height: o.height ?? b.h, selected: !keepSelection,
+          data: { assetId: d.assetId, w: d.w, h: d.h, label: d.label, prompt: d.prompt, genSpec: d.genSpec ? structuredClone(d.genSpec) : undefined },
+        }
+      } else {
+        const d = o.data
+        copy = {
+          id: uid('aud_'), type: 'audio', position: pos, width: o.width ?? b.w, height: o.height ?? b.h, selected: !keepSelection,
+          data: {
+            assetId: d.assetId, fileName: d.fileName, duration: d.duration, sampleRate: d.sampleRate, channels: d.channels,
+            seed: d.seed, text: d.text, voiceDesc: d.voiceDesc, label: d.label,
+            genSpec: d.genSpec ? structuredClone(d.genSpec) : undefined,
+            audioEdit: d.audioEdit ? structuredClone(d.audioEdit) : undefined,
+          },
         }
       }
       made[o.id] = copy.id
@@ -437,14 +485,17 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     return made
   }, [setNodes, setEdges])
 
-  // Alt + drag a generation card: the card you hold turns into a translucent ghost that follows the pointer, while a
+  // Alt + drag a card: the card you hold turns into a translucent ghost that follows the pointer, while a
   // solid card stays where it was. On drop the copy takes the ghost's place; the original keeps its results.
   const altDrag = useRef<{ start: Record<string, { x: number; y: number }>; copy: Record<string, string> } | null>(null)
   const onNodeDragStart = useCallback((e: MouseEvent | TouchEvent, _node: unknown, dragged: CanvasNode[]) => {
     setCtxMenu(null)
     dragging.current = true
     altDrag.current = null
-    const gens = dragged.filter(n => n.type === 'gen')
+    const gens = dragged.filter(n =>
+      n.type === 'gen' || n.type === 'agen' || n.type === 'vgen'
+      || ((n.type === 'image' || n.type === 'video' || n.type === 'audio') && !n.data.pending),
+    )
     if (!(e as MouseEvent).altKey || !gens.length) return
     const start = Object.fromEntries(gens.map(n => [n.id, { ...n.position }]))
     const copy = cloneGens(gens.map(n => n.id), start, true)
@@ -624,6 +675,42 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     void addToRefset(id, files)
   }, [addRefset, addToRefset])
 
+  const pasteCopiedImages = useCallback((copied: CopiedImage[], sets: CanvasNode[]) => {
+    if (sets.length === 1) {
+      editSlots(sets[0].id, ss => [...ss, ...copied.map(c => ({ id: uid('s'), assetId: c.id, w: c.w, h: c.h }))])
+    } else {
+      const base = rf.screenToFlowPosition({ x: window.innerWidth / 2 - 140, y: window.innerHeight / 2 - 100 })
+      const added: ImageNodeType[] = []
+      copied.forEach((c, i) => {
+        const spot = findFree([...nodesRef.current, ...added], base.x + i * 30, base.y, IMAGE_WIDTH, imgHeight(c.w, c.h) + 40)
+        added.push(newImageNode(c.id, c.w, c.h, spot.x, spot.y))
+      })
+      setNodes(ns => [...ns.map(n => (n.selected ? { ...n, selected: false } : n)), ...added.map(n => ({ ...n, selected: true }))] as CanvasNode[])
+    }
+    showToast(`已粘贴 ${copied.length} 张图片`)
+  }, [editSlots, rf, setNodes, showToast])
+
+  const copyImages = useCallback((imgs: ImageNodeType[]) => {
+    if (!imgs.length) return
+    const sorted = [...imgs].sort((a, b) => a.position.y - b.position.y || a.position.x - b.position.x)
+    const nonce = rememberCopied(sorted.map(n => ({ id: n.data.assetId, w: n.data.w, h: n.data.h })))
+    if (!canWriteSystemImageClipboard()) {
+      if (!isClipHelpDismissed()) {
+        setClipHelpOpen(true)
+        return
+      }
+      copyAssetImage(sorted[0].data.assetId, nonce)
+        .finally(() => showToast(imgs.length > 1 ? `已复制 ${imgs.length} 张图片到画板（局域网 HTTP 无法写入系统剪贴板）` : '已复制到画板（局域网 HTTP 无法写入系统剪贴板）'))
+      return
+    }
+    copyAssetImage(sorted[0].data.assetId, nonce)
+      .then(blob => {
+        markCopiedSystem(nonce, blob.size)
+        showToast(imgs.length > 1 ? `已复制 ${imgs.length} 张图片（粘贴回画板是全部，粘贴到其他软件只有第一张）` : '已复制图片')
+      })
+      .catch(() => showToast('复制失败，请检查浏览器剪贴板权限或重试', true))
+  }, [showToast])
+
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const t = e.target as HTMLElement | null
@@ -632,34 +719,43 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
       const files = Array.from(cd?.files ?? [])
       const sets = nodesRef.current.filter(n => n.selected && n.type === 'refset')
       const put = (list: File[]) => { if (sets.length === 1) void addToRefset(sets[0].id, list); else placeImages(list) }
-      if (files.some(f => f.type.startsWith('image/'))) { e.preventDefault(); put(files); return }
+      const clip = recallCopiedClip()
+      const imgFiles = files.filter(f => f.type.startsWith('image/'))
+      const hasAudio = files.some(f => f.type.startsWith('audio/') || /\.(wav|mp3|flac|ogg|m4a)$/i.test(f.name))
+      if (imgFiles.length || hasAudio) {
+        e.preventDefault()
+        if (!hasAudio && clip?.sysCopied && clip.pngSize && imgFiles.length === 1 && imgFiles[0].type === 'image/png' && imgFiles[0].size === clip.pngSize) {
+          pasteCopiedImages(clip.items, sets)
+        } else {
+          put(files)
+        }
+        return
+      }
       const html = cd?.getData('text/html') ?? ''
       const text = cd?.getData('text/plain') ?? ''
       if (html.includes('<img')) {
         e.preventDefault()
-        void imageFromHtml(html).then(f => { if (f) put([f]) }).catch(() => showToast('无法读取粘贴的图片', true))
+        const htmlNonce = clipNonceFromHtml(html)
+        if (htmlNonce && clip && clip.nonce === htmlNonce) {
+          pasteCopiedImages(clip.items, sets)
+          return
+        }
+        void imageFromHtml(html).then(f => {
+          if (!f) return
+          if (clip?.sysCopied && clip.pngSize && f.size === clip.pngSize) pasteCopiedImages(clip.items, sets)
+          else put([f])
+        }).catch(() => showToast('无法读取粘贴的图片', true))
         return
       }
-      const copied = text.trim() ? [] : recallCopied()
+      const copied = clip && (!text.trim() || !clip.sysCopied) ? clip.items : []
       if (!copied.length) return
       // pictures copied inside the app: paste them without uploading anything
       e.preventDefault()
-      if (sets.length === 1) {
-        editSlots(sets[0].id, ss => [...ss, ...copied.map(c => ({ id: uid('s'), assetId: c.id, w: c.w, h: c.h }))])
-      } else {
-        const base = rf.screenToFlowPosition({ x: window.innerWidth / 2 - 140, y: window.innerHeight / 2 - 100 })
-        const added: ImageNodeType[] = []
-        copied.forEach((c, i) => {
-          const spot = findFree([...nodesRef.current, ...added], base.x + i * 30, base.y, IMAGE_WIDTH, imgHeight(c.w, c.h) + 40)
-          added.push(newImageNode(c.id, c.w, c.h, spot.x, spot.y))
-        })
-        setNodes(ns => [...ns.map(n => (n.selected ? { ...n, selected: false } : n)), ...added.map(n => ({ ...n, selected: true }))] as CanvasNode[])
-      }
-      showToast(`已粘贴 ${copied.length} 张图片`)
+      pasteCopiedImages(copied, sets)
     }
     window.addEventListener('paste', onPaste)
     return () => window.removeEventListener('paste', onPaste)
-  }, [placeImages, addToRefset, editSlots, rf, setNodes, showToast])
+  }, [placeImages, addToRefset, pasteCopiedImages, showToast])
 
   // Ctrl/Cmd+C on selected pictures copies the picture itself (as an image) to the system clipboard.
   // ---- undo for deletions (Ctrl+Z): every delete (key, ✕ button, menu) is remembered with its lines
@@ -699,16 +795,11 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
       const imgs = nodesRef.current.filter((n): n is ImageNodeType => n.type === 'image' && !!n.selected && !n.data.pending && !!n.data.assetId)
       if (!imgs.length) return
       e.preventDefault()
-      const sorted = [...imgs].sort((a, b) => a.position.y - b.position.y || a.position.x - b.position.x)
-      // all selected pictures can be pasted back into any board; the system clipboard takes the first one
-      rememberCopied(sorted.map(n => ({ id: n.data.assetId, w: n.data.w, h: n.data.h })))
-      copyAssetImage(sorted[0].data.assetId)
-        .then(() => showToast(imgs.length > 1 ? `已复制 ${imgs.length} 张图片（粘贴回画板是全部，粘贴到其他软件只有第一张）` : '已复制图片'))
-        .catch(() => showToast(imgs.length > 1 ? `已复制 ${imgs.length} 张图片，可粘贴回画板` : '已复制图片，可粘贴回画板（系统剪贴板不可用）'))
+      copyImages(imgs)
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [showToast])
+  }, [copyImages])
 
   const fitAll = useCallback(() => { void rf.fitView({ duration: 250, padding: 0.2, maxZoom: 1 }) }, [rf])
   const focusNode = useCallback((id: string) => {
@@ -722,14 +813,19 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
       if (t && (['TEXTAREA', 'INPUT', 'SELECT'].includes(t.tagName) || t.isContentEditable)) return
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'z') { e.preventDefault(); undoDelete(); return }
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'd') {
-        const ids = nodesRef.current.filter(n => n.selected && (n.type === 'gen' || n.type === 'agen')).map(n => n.id)
+        const ids = nodesRef.current.filter(n =>
+          n.selected && (
+            n.type === 'gen' || n.type === 'agen' || n.type === 'vgen'
+            || ((n.type === 'image' || n.type === 'video' || n.type === 'audio') && !n.data.pending)
+          ),
+        ).map(n => n.id)
         if (ids.length) { e.preventDefault(); cloneGens(ids) }
         return
       }
       if (e.ctrlKey || e.metaKey || e.altKey) return
       const k = e.key.toLowerCase()
-      if (k === 'escape') { setPreviewId(null); setDropMenu(null); setCtxMenu(null); return }
-      if (previewId || audioEditId) return
+      if (k === 'escape') { setPreviewId(null); setClipHelpOpen(false); setDropMenu(null); setCtxMenu(null); return }
+      if (previewId || audioEditId || clipHelpOpen) return
       if (k === 'a') { e.preventDefault(); addGenCard() }
       else if (k === 'u') { e.preventDefault(); uploadAtRef.current = undefined; fileInput.current?.click() }
       else if (k === 'r') { e.preventDefault(); addRefset() }
@@ -741,7 +837,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [addGenCard, addRefset, addVideoCard, addAudioCard, addWhiteboard, fitAll, previewId, audioEditId, cloneGens, undoDelete])
+  }, [addGenCard, addRefset, addVideoCard, addAudioCard, addWhiteboard, fitAll, previewId, audioEditId, clipHelpOpen, cloneGens, undoDelete])
 
   // ---- image editing: save the exported image and the editable source together
   const [markupFor, setMarkupFor] = useState<{ id: string; base: string } | null>(null)
@@ -1810,7 +1906,10 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
       const imgs = active.filter((n): n is ImageNodeType => n.type === 'image' && !n.data.pending && !!n.data.assetId)
       const items: ContextMenuItem[] = []
       if (imgs.length >= 1) {
-        items.push({ label: '作为参考', icon: <BananaIcon />, onClick: () => continueFrom(imgs.map(n => n.id)) })
+        items.push(
+          { label: '复制图片', icon: <CopyIcon />, shortcut: 'Ctrl+C', onClick: () => copyImages(imgs) },
+          { label: '作为参考', icon: <BananaIcon />, onClick: () => continueFrom(imgs.map(n => n.id)) },
+        )
       }
       if (imgs.length >= 2) {
         items.push(
@@ -1859,13 +1958,9 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
             label: '复制图片',
             icon: <CopyIcon />,
             shortcut: 'Ctrl+C',
-            onClick: () => {
-              rememberCopied([{ id: d.assetId, w: d.w, h: d.h }])
-              copyAssetImage(d.assetId)
-                .then(() => showToast('已复制图片'))
-                .catch(() => showToast('已复制图片，可粘贴回画板'))
-            },
+            onClick: () => copyImages([node]),
           },
+          { label: '复制卡片', icon: <CopyIcon />, shortcut: 'Ctrl+D', onClick: () => duplicate(node.id) },
           { sep: true },
           delItem,
         ],
@@ -1877,7 +1972,11 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
         if (resolveRecreateSpec(node)) {
           items.push({ label: '生成同款', icon: <SparkleIcon />, onClick: () => recreateFrom(node.id) })
         }
-        items.push({ label: '下载', icon: <DownloadIcon />, href: downloadUrl(node.data.assetId) }, { sep: true })
+        items.push(
+          { label: '复制卡片', icon: <CopyIcon />, shortcut: 'Ctrl+D', onClick: () => duplicate(node.id) },
+          { label: '下载', icon: <DownloadIcon />, href: downloadUrl(node.data.assetId) },
+          { sep: true },
+        )
       }
       items.push(delItem)
       return { x: ctxMenu.x, y: ctxMenu.y, items }
@@ -1889,12 +1988,16 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
         if (resolveRecreateSpec(node)) {
           items.push({ label: '生成同款', icon: <SparkleIcon />, onClick: () => recreateFrom(node.id) })
         }
-        items.push({ label: '下载', icon: <DownloadIcon />, href: downloadUrl(node.data.assetId) }, { sep: true })
+        items.push(
+          { label: '复制卡片', icon: <CopyIcon />, shortcut: 'Ctrl+D', onClick: () => duplicate(node.id) },
+          { label: '下载', icon: <DownloadIcon />, href: downloadUrl(node.data.assetId) },
+          { sep: true },
+        )
       }
       items.push(delItem)
       return { x: ctxMenu.x, y: ctxMenu.y, items }
     }
-    if (node.type === 'gen' || node.type === 'agen') {
+    if (node.type === 'gen' || node.type === 'agen' || node.type === 'vgen') {
       return {
         x: ctxMenu.x,
         y: ctxMenu.y,
@@ -1918,7 +2021,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
       }
     }
     return { x: ctxMenu.x, y: ctxMenu.y, items: [delItem] }
-  }, [ctxMenu, nodes, models.length, addWhiteboard, addGenCard, addVideoCard, addAudioCard, addRefset, continueFrom, mergeIntoRefset, openCompose, editImage, editAudio, recreateFrom, resolveRecreateSpec, duplicate, editSlots, dissolve, rf, showToast])
+  }, [ctxMenu, nodes, models.length, addWhiteboard, addGenCard, addVideoCard, addAudioCard, addRefset, continueFrom, copyImages, mergeIntoRefset, openCompose, editImage, editAudio, recreateFrom, resolveRecreateSpec, duplicate, editSlots, dissolve, rf])
 
   const selectedImages = nodes.filter(n => n.selected && n.type === 'image' && !n.data.pending && n.data.assetId)
   const selectedImageIsWhiteboard = !!(selectedImages[0] as ImageNodeType | undefined)?.data.whiteboard
@@ -1936,6 +2039,20 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     const above = y1 * viewport.zoom + viewport.y - 14 - 46
     return {
       left: Math.min(Math.max(((x1 + x2) / 2) * viewport.zoom + viewport.x, 230), innerWidth - 230),
+      top: below + 46 > innerHeight - 80 ? Math.max(8, above) : below,
+    }
+  })()
+
+  const audioSel = nodes.filter((n): n is AudioNodeType => n.type === 'audio' && !!n.selected && !n.data.pending && !!n.data.assetId)
+  const audioBar = (() => {
+    if (audioSel.length !== 1 || selectedImages.length) return null
+    const n = audioSel[0]
+    const b = nodeBox(n)
+    const below = (n.position.y + b.h) * viewport.zoom + viewport.y + 14
+    const above = n.position.y * viewport.zoom + viewport.y - 14 - 46
+    return {
+      node: n,
+      left: Math.min(Math.max(((n.position.x + b.w / 2) * viewport.zoom) + viewport.x, 190), innerWidth - 190),
       top: below + 46 > innerHeight - 80 ? Math.max(8, above) : below,
     }
   })()
@@ -1961,6 +2078,12 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
           nodes={nodes} edges={shownEdges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
           onNodesChange={handleNodesChange} onEdgesChange={handleEdgesChange}
           onNodeDragStart={onNodeDragStart} onNodeDragStop={onNodeDragStop}
+          onNodeClick={e => {
+            const t = e.target as HTMLElement | null
+            if (!t?.closest('input, textarea, select, [contenteditable="true"], .status-out')) {
+              getSelection()?.removeAllRanges()
+            }
+          }}
           onConnect={onConnect} onConnectStart={onConnectStart} onConnectEnd={onConnectEnd} isValidConnection={isValidConnection}
           onMoveStart={() => setCtxMenu(null)}
           onMoveEnd={(_e, vp) => { viewportRef.current = vp; void saveNow() }}
@@ -2092,6 +2215,19 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
             )}
           </div>
         )}
+        {audioBar && (
+          <div className="selbar selbar-float" style={{ left: audioBar.left, top: audioBar.top }}>
+            <button className="primary" onClick={() => editAudio(audioBar.node.id)} title="打开配音变速变调工作台（PR 时间重映射）">
+              <WaveIcon />{audioBar.node.data.audioEdit ? '再次编辑' : '编辑音频'}
+            </button>
+            {resolveRecreateSpec(audioBar.node) && (
+              <button onClick={() => recreateFrom(audioBar.node.id)} title="在附近新建一张相同参数的音频生成卡片">
+                <SparkleIcon />生成同款
+              </button>
+            )}
+            <a className="btn" href={downloadUrl(audioBar.node.data.assetId)} title="下载音频">下载</a>
+          </div>
+        )}
         {markupNode && markupFor && (
           <MarkupEditor
             markup={markupNode.data.markup ?? { base: markupFor.base, w: markupNode.data.w, h: markupNode.data.h, shapes: [] }}
@@ -2141,6 +2277,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
             onClose={() => setCtxMenu(null)}
           />
         )}
+        {clipHelpOpen && <ClipboardHelpModal onClose={() => setClipHelpOpen(false)} />}
         {previewId && (
           <div className="lightbox" onClick={() => setPreviewId(null)}>
             <img src={assetUrl(previewId)} alt="" />

@@ -1,6 +1,7 @@
 """Tests for the standalone audio_service and flow-canvas audio generation/editing integration."""
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import math
@@ -415,6 +416,48 @@ class AudioServiceTests(unittest.TestCase):
                 self.assertEqual(imp_nodes["aud1"]["data"]["assetId"], committed["id"])
                 self.assertEqual(imp_nodes["aud1"]["data"]["audioEdit"]["baseAssetId"], asset_id)
                 self.assertEqual(imp_nodes["aud1"]["data"]["audioEdit"]["clips"], test_clips)
+
+    def test_idle_watchdog_stops_engine_process(self) -> None:
+        class DummyProc:
+            def __init__(self) -> None:
+                self.terminated = False
+                self.rc: int | None = None
+
+            def poll(self) -> int | None:
+                return self.rc
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self.rc = 0
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+                root = Path(td)
+                s = AudioSettings(models_dir=root, runtime_dir=root / "rt", workspace_dir=root / "ws", idle_unload_ms=50)
+                em = EngineManager(s)
+                em._watchdog_interval = 0.02
+                proc = DummyProc()
+                em._proc = proc  # type: ignore[assignment]
+                em._in_flight = 1
+                em._last_activity = time.monotonic() - 1.0
+                em.start_watchdog()
+                try:
+                    await asyncio.sleep(0.08)
+                    self.assertIsNotNone(em._proc)
+                    self.assertFalse(proc.terminated)
+
+                    em._in_flight = 0
+                    em._last_activity = time.monotonic() - 0.1
+                    await asyncio.sleep(0.12)
+                    self.assertTrue(proc.terminated)
+                    self.assertIsNone(em._proc)
+                finally:
+                    await em.shutdown()
+
+        asyncio.run(scenario())
 
 
 if __name__ == "__main__":
