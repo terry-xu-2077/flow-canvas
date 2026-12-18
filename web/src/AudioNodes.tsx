@@ -792,7 +792,7 @@ function AudioResultCard({ data, selected, durStr, edited, handoff }: {
   const pct = dur ? Math.max(0, Math.min(100, (cur / dur) * 100)) : 0
   const hasSeed = typeof data.seed === 'number' && data.seed >= 0
   const modelName = data.genSpec?.model ? (data.label || data.genSpec.model) : (data.label || (edited ? '已编辑音频' : '语音'))
-  const previewText = (data.text || data.voiceDesc || '').trim()
+  const headline = (data.text || '').trim() || modelName
 
   return (
     <div ref={cardRef} className={`card image audio-card audio-card-v2${selected ? ' selected' : ''}${playing ? ' is-playing' : ''}`}>
@@ -820,20 +820,25 @@ function AudioResultCard({ data, selected, durStr, edited, handoff }: {
         }}
       />
       <div className="ac-head">
-        <span className="ac-title" title={modelName}><AudioIcon className="ac-title-ico" />{modelName}{edited && <span className="audio-badge edited">已编辑</span>}</span>
-        <button
-          className={`ac-info-btn nodrag nopan${infoOpen ? ' on' : ''}`} type="button" title="查看种子与生成参数"
-          onClick={e => { e.stopPropagation(); setInfoOpen(o => !o) }}
-        >!</button>
+        <span className="ac-title" title={headline}>
+          <AudioIcon className="ac-title-ico" />
+          <span className="ac-title-text">{headline}</span>
+        </span>
+        <span className="ac-head-right">
+          {edited && <span className="audio-badge edited">已编辑</span>}
+          <button
+            className={`ac-info-btn nodrag nopan${infoOpen ? ' on' : ''}`} type="button" title="查看模型、种子与生成参数"
+            onClick={e => { e.stopPropagation(); setInfoOpen(o => !o) }}
+          >!</button>
+        </span>
       </div>
 
-      <div className="ac-center nodrag nopan" onClick={toggle} title={playing ? '暂停' : '播放'}>
-        <div className="ac-viz" aria-hidden="true">
+      <div className="ac-center">
+        <div className="ac-viz nodrag nopan" onClick={toggle} title={playing ? '暂停' : '播放'} role="button" aria-label={playing ? '暂停' : '播放'}>
           {VIZ_BARS.map((b, i) => (
             <div key={i} className={`ac-bar${b.tone ? ' ' + b.tone : ''}`} style={{ '--track-h': `${b.track}px` } as React.CSSProperties} />
           ))}
         </div>
-        {previewText && <div className="ac-text">{previewText}</div>}
       </div>
 
       <div className="ac-player nodrag nopan nowheel">
