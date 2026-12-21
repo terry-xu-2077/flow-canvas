@@ -96,42 +96,51 @@ class BoardBody(BaseModel):
     data: Optional[dict] = None
     base_rev: Optional[int] = None   # the revision this client loaded; a newer one saved elsewhere is not overwritten
     client_id: Optional[str] = Field(default=None, max_length=120)
+    conflict_copy: bool = False      # allows a tab that lost the edit lock to save its unsaved edits into a brand-new copy board
 
 
 class LockBody(BaseModel):
     client_id: str = Field(min_length=1, max_length=120)
     action: Literal["acquire", "heartbeat", "takeover", "release"] = "acquire"
+    board_id: Optional[str] = Field(default=None, max_length=64)
 
 
-class BoardLocks:
-    """In-memory per-board write lease: first tab to open gets write access; later tabs open read-only until released or taken over."""
+class UserLocks:
+    """In-memory per-user write lease: first tab to select a user gets write access to all their boards;
+    later tabs selecting that user enter guest read-only mode until the owner leaves or they take over."""
     def __init__(self, ttl: float = 45.0):
         self.ttl = ttl
         self._lock = threading.Lock()
-        self._entries: dict[tuple[str, str], dict[str, Any]] = {}
+        self._entries: dict[str, dict[str, Any]] = {}
 
-    def _active(self, key: tuple[str, str], now: float) -> Optional[dict[str, Any]]:
-        entry = self._entries.get(key)
+    def _active(self, user: str, now: float) -> Optional[dict[str, Any]]:
+        entry = self._entries.get(user)
         if entry and entry["expires"] <= now:
-            del self._entries[key]
+            del self._entries[user]
             return None
         return entry
 
-    def acquire(self, user: str, board_id: str, client_id: str, ip: str, force: bool = False) -> dict[str, Any]:
+    def online_map(self) -> dict[str, str]:
         now = time.monotonic()
-        key = (user, board_id)
         with self._lock:
-            cur = self._active(key, now)
+            expired = [u for u, e in self._entries.items() if e["expires"] <= now]
+            for u in expired:
+                del self._entries[u]
+            return {u: e["ip"] for u, e in self._entries.items()}
+
+    def acquire(self, user: str, client_id: str, ip: str, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            cur = self._active(user, now)
             if cur is None or cur["client_id"] == client_id or force:
-                self._entries[key] = {"client_id": client_id, "ip": ip, "expires": now + self.ttl}
+                self._entries[user] = {"client_id": client_id, "ip": ip, "expires": now + self.ttl}
                 return {"owner": True, "locked": False, "holder_ip": ip}
             return {"owner": False, "locked": True, "holder_ip": cur["ip"]}
 
-    def heartbeat(self, user: str, board_id: str, client_id: str, ip: str) -> dict[str, Any]:
+    def heartbeat(self, user: str, client_id: str, ip: str) -> dict[str, Any]:
         now = time.monotonic()
-        key = (user, board_id)
         with self._lock:
-            cur = self._active(key, now)
+            cur = self._active(user, now)
             if cur is None:
                 return {"owner": False, "locked": False, "holder_ip": ""}
             if cur["client_id"] == client_id:
@@ -140,32 +149,29 @@ class BoardLocks:
                 return {"owner": True, "locked": False, "holder_ip": ip}
             return {"owner": False, "locked": True, "holder_ip": cur["ip"]}
 
-    def release(self, user: str, board_id: str, client_id: str) -> dict[str, Any]:
+    def release(self, user: str, client_id: str) -> dict[str, Any]:
         now = time.monotonic()
-        key = (user, board_id)
         with self._lock:
-            cur = self._active(key, now)
+            cur = self._active(user, now)
             if cur and cur["client_id"] == client_id:
-                del self._entries[key]
+                del self._entries[user]
                 return {"owner": False, "locked": False, "holder_ip": ""}
             if cur:
                 return {"owner": False, "locked": True, "holder_ip": cur["ip"]}
             return {"owner": False, "locked": False, "holder_ip": ""}
 
-    def is_locked_by_other(self, user: str, board_id: str, client_id: str) -> bool:
+    def is_locked_by_other(self, user: str, client_id: str) -> bool:
         now = time.monotonic()
-        key = (user, board_id)
         with self._lock:
-            cur = self._active(key, now)
+            cur = self._active(user, now)
             return cur is not None and cur["client_id"] != client_id
 
-    def touch(self, user: str, board_id: str, client_id: str, ip: str) -> None:
+    def touch(self, user: str, client_id: str, ip: str) -> None:
         now = time.monotonic()
-        key = (user, board_id)
         with self._lock:
-            cur = self._active(key, now)
+            cur = self._active(user, now)
             if cur is None or cur["client_id"] == client_id:
-                self._entries[key] = {"client_id": client_id, "ip": ip, "expires": now + self.ttl}
+                self._entries[user] = {"client_id": client_id, "ip": ip, "expires": now + self.ttl}
 
 
 def create_app(
@@ -185,7 +191,7 @@ def create_app(
         timeout=settings.upscale_timeout,
     )
     runner = JobRunner(settings, store, gateway, audio=audio, upscale=upscale_svc)
-    board_locks = BoardLocks()
+    user_locks = UserLocks()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -203,7 +209,13 @@ def create_app(
     app.state.settings, app.state.store, app.state.runner, app.state.gateway, app.state.audio, app.state.upscale = (
         settings, store, runner, gateway, audio, upscale_svc
     )
-    app.state.board_locks = board_locks
+    app.state.user_locks = user_locks
+
+    def require_write(user: str, request: Request, client_id: Optional[str] = None) -> Optional[str]:
+        cid = client_id or request.headers.get("x-client-id")
+        if cid and user_locks.is_locked_by_other(user, cid):
+            raise HTTPException(409, "当前为访客只读模式，该用户正在另一处编辑中")
+        return cid
 
     def decode_user(x_user: Optional[str] = Header(default=None)) -> str:
         """The X-User header carries the user's uuid; a plain name still works for clients from before ids existed."""
@@ -339,8 +351,30 @@ def create_app(
     # ---- boards
     @app.get("/api/users")
     async def list_users():
-        # LAN tool: the login page offers the existing users (id, name, avatar)
-        return {"users": store.list_users()}
+        # LAN tool: the login page offers the existing users (id, name, avatar) and whether someone is actively editing as them
+        active = user_locks.online_map()
+        users = store.list_users()
+        for u in users:
+            u["online"] = u["id"] in active
+            u["holder_ip"] = active.get(u["id"], "")
+        return {"users": users}
+
+    @app.post("/api/user/lock")
+    async def user_lock(body: LockBody, request: Request, user: str = user_dep):
+        ip = request.client.host if request.client else ""
+        if body.action == "acquire":
+            state = user_locks.acquire(user, body.client_id, ip, force=False)
+        elif body.action == "takeover":
+            state = user_locks.acquire(user, body.client_id, ip, force=True)
+        elif body.action == "heartbeat":
+            state = user_locks.heartbeat(user, body.client_id, ip)
+        else:
+            state = user_locks.release(user, body.client_id)
+        if body.board_id:
+            rev = store.get_board_rev(user, body.board_id)
+            if rev is not None:
+                state["rev"] = rev
+        return state
 
     @app.post("/api/users")
     async def create_user(body: UserBody):
@@ -357,7 +391,8 @@ def create_app(
         return store.get_user(user)
 
     @app.put("/api/me")
-    async def update_me(body: UserBody, user: str = user_dep):
+    async def update_me(body: UserBody, request: Request, user: str = user_dep):
+        require_write(user, request)
         name = body.name.strip() if body.name is not None else None
         if name is not None and not USER_RE.match(name):
             raise HTTPException(400, "名字需要 1–32 个字符")
@@ -377,7 +412,9 @@ def create_app(
         return {"boards": store.list_boards(user)}
 
     @app.post("/api/boards")
-    async def create_board(body: BoardBody, user: str = user_dep):
+    async def create_board(body: BoardBody, request: Request, user: str = user_dep):
+        if not body.conflict_copy:
+            require_write(user, request, body.client_id)
         board = store.create_board(user, uuid.uuid4().hex[:12], (body.name or "未命名画板").strip() or "未命名画板")
         return board
 
@@ -403,6 +440,7 @@ def create_app(
     @app.post("/api/boards/import")
     async def import_board(request: Request, name: str = "", user: str = user_dep):
         """Create a board from a zip: one exported by the zip download, or just a zip of pictures (laid out in a grid)."""
+        require_write(user, request)
         raw = await read_body(request, 2 * 1024 ** 3, "zip 文件")
         try:
             return boards_io.import_zip(settings, store, raw, name, user)
@@ -422,8 +460,8 @@ def create_app(
     async def save_board(board_id: str, body: BoardBody, request: Request, user: str = user_dep):
         if body.data is None and body.name is None:
             raise HTTPException(400, "没有要保存的内容")
-        if body.client_id and board_locks.is_locked_by_other(user, board_id, body.client_id):
-            raise HTTPException(409, "这块画板正由其他窗口编辑中，请先接管编辑或另存为新画板（你这里的改动没有保存）")
+        is_new_copy = body.conflict_copy and body.base_rev == 0
+        cid = None if is_new_copy else require_write(user, request, body.client_id)
         if body.data is not None:
             try:
                 rev = store.save_board(user, board_id, body.data, body.name, body.base_rev)
@@ -431,31 +469,16 @@ def create_app(
                 raise HTTPException(409, "这块画板已在别处被修改，请刷新页面后再编辑（你这里的改动没有保存）")
             if rev is None:
                 raise HTTPException(404, "画板不存在")
-            if body.client_id:
-                board_locks.touch(user, board_id, body.client_id, request.client.host if request.client else "")
+            if cid:
+                user_locks.touch(user, cid, request.client.host if request.client else "")
             return {"ok": True, "rev": rev}
         if not store.rename_board(user, board_id, body.name or ""):
             raise HTTPException(404, "画板不存在")
         return {"ok": True}
 
-    @app.post("/api/boards/{board_id}/lock")
-    async def board_lock(board_id: str, body: LockBody, request: Request, user: str = user_dep):
-        rev = store.get_board_rev(user, board_id)
-        if rev is None:
-            raise HTTPException(404, "画板不存在")
-        ip = request.client.host if request.client else ""
-        if body.action == "acquire":
-            state = board_locks.acquire(user, board_id, body.client_id, ip, force=False)
-        elif body.action == "takeover":
-            state = board_locks.acquire(user, board_id, body.client_id, ip, force=True)
-        elif body.action == "heartbeat":
-            state = board_locks.heartbeat(user, board_id, body.client_id, ip)
-        else:
-            state = board_locks.release(user, board_id, body.client_id)
-        return {**state, "rev": rev}
-
     @app.delete("/api/boards/{board_id}")
-    async def delete_board(board_id: str, user: str = user_dep):
+    async def delete_board(board_id: str, request: Request, user: str = user_dep):
+        require_write(user, request)
         if not store.delete_board(user, board_id):
             raise HTTPException(404, "画板不存在")
         return {"ok": True}

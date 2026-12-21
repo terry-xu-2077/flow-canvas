@@ -92,35 +92,45 @@ def test_oversized_upload_is_refused(tmp_path):
         assert res.status_code == 400 and "太大" in res.json()["error"]
 
 
-def test_board_lock_first_writer_second_readonly_and_takeover(tmp_path):
+def test_user_lock_first_writer_second_guest_and_takeover(tmp_path):
     app, _ = make_app(tmp_path)
     with TestClient(app) as client:
-        client.headers["X-User"] = paid_user(app, client, "小明")
-        bid = client.post("/api/boards", json={"name": "b"}).json()["id"]
-        # first tab acquires write lock
-        r1 = client.post(f"/api/boards/{bid}/lock", json={"client_id": "tab-1", "action": "acquire"}).json()
-        assert r1["owner"] is True and r1["locked"] is False and r1["rev"] == 0
-        # second tab gets read-only (locked=True)
-        r2 = client.post(f"/api/boards/{bid}/lock", json={"client_id": "tab-2", "action": "acquire"}).json()
+        uid = paid_user(app, client, "小明")
+        client.headers["X-User"] = uid
+        bid1 = client.post("/api/boards", json={"name": "b1"}).json()["id"]
+        bid2 = client.post("/api/boards", json={"name": "b2"}).json()["id"]
+        # first tab acquires user-level write lock
+        r1 = client.post("/api/user/lock", json={"client_id": "tab-1", "action": "acquire"}).json()
+        assert r1["owner"] is True and r1["locked"] is False
+        # /api/users reports the user as online
+        users = client.get("/api/users").json()["users"]
+        assert any(u["id"] == uid and u["online"] is True for u in users)
+        # second tab selecting this user enters guest read-only mode across ALL boards
+        r2 = client.post("/api/user/lock", json={"client_id": "tab-2", "action": "acquire"}).json()
         assert r2["owner"] is False and r2["locked"] is True
-        # second tab cannot save while first tab holds the lock
-        blocked = client.put(f"/api/boards/{bid}", json={"data": {"nodes": []}, "base_rev": 0, "client_id": "tab-2"})
-        assert blocked.status_code == 409
-        # first tab can save
-        ok = client.put(f"/api/boards/{bid}", json={"data": {"nodes": [{"id": "n1"}]}, "base_rev": 0, "client_id": "tab-1"})
+        # guest cannot save any board, create a board, delete a board, or edit profile
+        assert client.put(f"/api/boards/{bid1}", json={"data": {"nodes": []}, "base_rev": 0, "client_id": "tab-2"}).status_code == 409
+        assert client.put(f"/api/boards/{bid2}", json={"data": {"nodes": []}, "base_rev": 0, "client_id": "tab-2"}).status_code == 409
+        assert client.post("/api/boards", json={"name": "x"}, headers={"X-Client-Id": "tab-2"}).status_code == 409
+        assert client.delete(f"/api/boards/{bid2}", headers={"X-Client-Id": "tab-2"}).status_code == 409
+        assert client.put("/api/me", json={"name": "小红"}, headers={"X-Client-Id": "tab-2"}).status_code == 409
+        # owner can save
+        ok = client.put(f"/api/boards/{bid1}", json={"data": {"nodes": [{"id": "n1"}]}, "base_rev": 0, "client_id": "tab-1"})
         assert ok.status_code == 200 and ok.json()["rev"] == 1
-        # second tab sees new rev on heartbeat
-        hb2 = client.post(f"/api/boards/{bid}/lock", json={"client_id": "tab-2", "action": "heartbeat"}).json()
+        # guest heartbeat with board_id sees new rev
+        hb2 = client.post("/api/user/lock", json={"client_id": "tab-2", "action": "heartbeat", "board_id": bid1}).json()
         assert hb2["owner"] is False and hb2["locked"] is True and hb2["rev"] == 1
-        # second tab takes over
-        tk = client.post(f"/api/boards/{bid}/lock", json={"client_id": "tab-2", "action": "takeover"}).json()
+        # guest takes over
+        tk = client.post("/api/user/lock", json={"client_id": "tab-2", "action": "takeover"}).json()
         assert tk["owner"] is True and tk["locked"] is False
         # first tab heartbeat now reports lost ownership
-        hb1 = client.post(f"/api/boards/{bid}/lock", json={"client_id": "tab-1", "action": "heartbeat"}).json()
+        hb1 = client.post("/api/user/lock", json={"client_id": "tab-1", "action": "heartbeat"}).json()
         assert hb1["owner"] is False and hb1["locked"] is True
-        # second tab releases, lock becomes free
-        rel = client.post(f"/api/boards/{bid}/lock", json={"client_id": "tab-2", "action": "release"}).json()
+        # second tab releases, lock becomes free and user is offline
+        rel = client.post("/api/user/lock", json={"client_id": "tab-2", "action": "release"}).json()
         assert rel["owner"] is False and rel["locked"] is False
+        users = client.get("/api/users").json()["users"]
+        assert any(u["id"] == uid and u["online"] is False for u in users)
 
 
 def test_library_returns_generation_params_and_refs(tmp_path):

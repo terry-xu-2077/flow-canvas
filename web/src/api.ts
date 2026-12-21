@@ -127,10 +127,24 @@ export interface JobInfo {
   label?: string   // "厂商 · 模型名" of the source that made it
 }
 export interface ResultFile { id: string; mime: string; label: string; w?: number; h?: number }
-export interface UserInfo { id: string; name: string; avatar: string; boards?: number }
+export interface UserInfo { id: string; name: string; avatar: string; boards?: number; online?: boolean; holder_ip?: string }
 export interface AssetInfo { id: string; w: number; h: number; mime: string }
 
 const USER_KEY = 'fc_user'
+const TAB_KEY = 'fc_tab_id'
+export function getTabClientId(): string {
+  try {
+    const existing = sessionStorage.getItem(TAB_KEY)
+    if (existing) return existing
+    const id = typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+    sessionStorage.setItem(TAB_KEY, id)
+    return id
+  } catch {
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  }
+}
 export const getUser = () => localStorage.getItem(USER_KEY) || ''
 export const setUser = (id: string) => {
   if (getUser() !== id) localStorage.removeItem('fc_me') // cached profile of the previous user
@@ -141,6 +155,7 @@ export const clearUser = () => { localStorage.removeItem(USER_KEY); localStorage
 async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers)
   headers.set('X-User', encodeURIComponent(getUser()))
+  headers.set('X-Client-Id', getTabClientId())
   const res = await fetch(path, { ...init, headers })
   if (!res.ok) {
     let msg = `HTTP ${res.status}`
@@ -159,8 +174,8 @@ export interface LibraryItem {
   refs?: string[]; ref_metas?: { assetId: string; w: number; h: number }[]; ratio?: string; size?: string; quality?: string
 }
 
-export interface BoardLockState {
-  owner: boolean; locked: boolean; holder_ip: string; rev: number
+export interface UserLockState {
+  owner: boolean; locked: boolean; holder_ip: string; rev?: number
 }
 
 export const api = {
@@ -172,10 +187,14 @@ export const api = {
   me: () => call<UserInfo>('/api/me'),
   updateMe: (patch: { name?: string; avatar?: string }) => call<UserInfo>('/api/me', json('PUT', patch)),
   boards: () => call<{ boards: BoardMeta[] }>('/api/boards').then(r => r.boards),
-  createBoard: (name: string) => call<BoardMeta>('/api/boards', json('POST', { name })),
+  createBoard: (name: string, conflictCopy = false) =>
+    call<BoardMeta>('/api/boards', json('POST', { name, ...(conflictCopy ? { conflict_copy: true } : {}) })),
   getBoard: (id: string) => call<{ id: string; name: string; data: any; rev?: number }>(`/api/boards/${id}`),
-  saveBoard: (id: string, data: unknown, baseRev?: number, keepalive = false, clientId?: string) => {
-    const body = JSON.stringify({ data, base_rev: baseRev, ...(clientId ? { client_id: clientId } : {}) })
+  saveBoard: (id: string, data: unknown, baseRev?: number, keepalive = false, conflictCopy = false) => {
+    const body = JSON.stringify({
+      data, base_rev: baseRev, client_id: getTabClientId(),
+      ...(conflictCopy ? { conflict_copy: true } : {}),
+    })
     return call<{ ok: boolean; rev?: number }>(`/api/boards/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -183,11 +202,11 @@ export const api = {
       keepalive: keepalive && body.length < 60000,
     })
   },
-  boardLock: (id: string, clientId: string, action: 'acquire' | 'heartbeat' | 'takeover' | 'release', keepalive = false) =>
-    call<BoardLockState>(`/api/boards/${id}/lock`, {
+  userLock: (action: 'acquire' | 'heartbeat' | 'takeover' | 'release', boardId?: string, keepalive = false) =>
+    call<UserLockState>('/api/user/lock', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ client_id: clientId, action }),
+      body: JSON.stringify({ client_id: getTabClientId(), action, ...(boardId ? { board_id: boardId } : {}) }),
       keepalive,
     }),
   renameBoard: (id: string, name: string) => call<{ ok: boolean }>(`/api/boards/${id}`, json('PUT', { name })),

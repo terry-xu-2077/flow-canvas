@@ -80,19 +80,6 @@ function loadLocalViewport(id: string): { x: number; y: number; zoom: number } |
 function saveLocalViewport(id: string, vp: { x: number; y: number; zoom: number }) {
   try { localStorage.setItem(VP_KEY(id), JSON.stringify(vp)) } catch { /* ignore */ }
 }
-function getTabClientId(): string {
-  try {
-    const existing = sessionStorage.getItem('fc_tab_id')
-    if (existing) return existing
-    const id = typeof crypto !== 'undefined' && crypto.randomUUID
-      ? crypto.randomUUID()
-      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
-    sessionStorage.setItem('fc_tab_id', id)
-    return id
-  } catch {
-    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
-  }
-}
 function hydrateNodes(raw: unknown[]): CanvasNode[] {
   return (raw as CanvasNode[]).map(n => {
     const width = n.width ?? (n.type === 'image' ? IMAGE_WIDTH : n.type === 'video' ? VIDEO_WIDTH : n.type === 'audio' ? AUDIO_WIDTH : n.type === 'agen' ? AGEN_WIDTH : n.type === 'refset' ? REFSET_WIDTH : GEN_WIDTH)
@@ -104,8 +91,21 @@ function hydrateNodes(raw: unknown[]): CanvasNode[] {
     return { ...n, width, height } as CanvasNode
   })
 }
+export type SessionLockMode = 'loading' | 'writer' | 'readonly' | 'available' | 'lost'
 
-function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }) {
+interface BoardProps {
+  boardId: string
+  onBack: () => void
+  lockMode: SessionLockMode
+  holderIp: string
+  serverRev: number | null
+  dirtyCheckRef: React.MutableRefObject<(() => boolean) | null>
+  onTakeover: (force: boolean) => Promise<boolean>
+  onLockLost: () => void
+  onRefreshLock: () => Promise<void>
+}
+
+function BoardInner({ boardId, onBack, lockMode, holderIp, serverRev, dirtyCheckRef, onTakeover, onLockLost, onRefreshLock }: BoardProps) {
   const rf = useReactFlow()
   const [nodes, setNodes, onNodesChange] = useNodesState<CanvasNode>([])
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([])
@@ -146,11 +146,8 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
   const viewportRef = useRef<{ x: number; y: number; zoom: number }>({ x: 0, y: 0, zoom: 1 })
   const lastSaved = useRef('')
   const boardRev = useRef<number | 'conflict' | null>(null)   // the revision this tab last loaded / saved
-  const clientId = useRef(getTabClientId())
-  const [lockMode, setLockMode] = useState<'loading' | 'writer' | 'readonly' | 'available' | 'lost'>('loading')
   const lockModeRef = useRef(lockMode)
   lockModeRef.current = lockMode
-  const [holderIp, setHolderIp] = useState('')
   const [conflictSaving, setConflictSaving] = useState(false)
   const readOnly = lockMode !== 'writer'
   const readOnlyRef = useRef(readOnly)
@@ -176,7 +173,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     lastSaved.current = JSON.stringify(serialize(loadedNodes, loadedEdges))
   }, [boardId, rf, setEdges, setNodes])
 
-  // ---- load board + models + write lock (first opener writes, later openers are read-only)
+  // ---- load board + models
   const loadModels = useCallback(() => {
     api.models().then(r => { setModels(r.models); setMaxCount(r.max_count); if (r.upscale) setUpscale(r.upscale); setModelError('') })
       .catch(e => setModelError(String(e.message || e)))
@@ -184,19 +181,20 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
   useEffect(() => { loadModels() }, [loadModels])
   useEffect(() => {
     let dead = false
-    Promise.all([
-      api.getBoard(boardId),
-      api.boardLock(boardId, clientId.current, 'acquire').catch(() => ({ owner: true, locked: false, holder_ip: '', rev: -1 })),
-    ]).then(([b, lock]) => {
+    api.getBoard(boardId).then(b => {
       if (dead) return
       applyServerBoard(b, true)
-      setLockMode(lock.owner ? 'writer' : 'readonly')
-      setHolderIp(lock.holder_ip || '')
       setLoaded(true)
     }).catch(e => { if (!dead) setLoadError(String(e.message || e)) })
     return () => { dead = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [boardId])
+
+  // Let App's user-level heartbeat check whether this board has unsaved local edits before dropping write mode.
+  useEffect(() => {
+    dirtyCheckRef.current = () => !!lastSaved.current && JSON.stringify(serialize(nodesRef.current, edgesRef.current)) !== lastSaved.current
+    return () => { dirtyCheckRef.current = null }
+  }, [dirtyCheckRef])
 
   const backupLocalBoard = useCallback(() => {
     try {
@@ -205,10 +203,37 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     } catch { /* ignore */ }
   }, [boardId, name])
 
-  // ---- autosave (debounced; skips when nothing meaningful changed; only the lock holder writes)
+  useEffect(() => {
+    if (lockMode === 'lost') {
+      backupLocalBoard()
+      boardRev.current = 'conflict'
+      setSaveState('conflict')
+    }
+  }, [lockMode, backupLocalBoard])
+
+  // Auto-sync latest board content in guest/read-only mode whenever App's heartbeat reports a newer revision.
+  useEffect(() => {
+    if (!loaded || serverRev === null) return
+    const curRev = typeof boardRev.current === 'number' ? boardRev.current : -1
+    if (curRev < 0 || serverRev <= curRev) return
+    if (lockMode === 'readonly' || lockMode === 'available') {
+      let dead = false
+      api.getBoard(boardId).then(fresh => { if (!dead) applyServerBoard(fresh, false) }).catch(() => {})
+      return () => { dead = true }
+    }
+    if (lockMode === 'writer') {
+      const dirty = !!lastSaved.current && JSON.stringify(serialize(nodesRef.current, edgesRef.current)) !== lastSaved.current
+      if (dirty) onLockLost()
+      else {
+        let dead = false
+        api.getBoard(boardId).then(fresh => { if (!dead) applyServerBoard(fresh, false) }).catch(() => {})
+        return () => { dead = true }
+      }
+    }
+  }, [loaded, serverRev, lockMode, boardId, applyServerBoard, onLockLost])
+
+  // ---- autosave (debounced; skips when nothing meaningful changed; only the user lock holder writes)
   const saveNow = useCallback((keepalive = false) => {
-    // Saves run one after another (each waits for the previous revision number), and stop for good once the server
-    // says this board was changed from somewhere else: overwriting it would lose that work.
     saveChain.current = saveChain.current.then(async () => {
       if (lockModeRef.current !== 'writer' || boardRev.current === 'conflict' || !lastSaved.current) return
       const payload = serialize(nodesRef.current, edgesRef.current)
@@ -216,7 +241,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
       if (text === lastSaved.current) return
       setSaveState('saving')
       try {
-        const res = await api.saveBoard(boardId, payload, boardRev.current ?? undefined, keepalive, clientId.current)
+        const res = await api.saveBoard(boardId, payload, boardRev.current ?? undefined, keepalive)
         if (typeof res.rev === 'number') boardRev.current = res.rev
         lastSaved.current = text
         setSaveState('saved')
@@ -225,99 +250,40 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
           backupLocalBoard()
           boardRev.current = 'conflict'
           setSaveState('conflict')
-          setLockMode('lost')
+          onLockLost()
         } else setSaveState('error')
       }
     })
     return saveChain.current
-  }, [boardId, backupLocalBoard])
+  }, [boardId, backupLocalBoard, onLockLost])
   useEffect(() => {
     if (!loaded || readOnly) return
     const t = setTimeout(() => { if (!dragging.current) void saveNow() }, 800)
     return () => clearTimeout(t)
   }, [nodes, edges, loaded, readOnly, saveNow])
-  // Leaving the board (back button, switching boards, closing tab) flushes edits and releases the write lock.
-  useEffect(() => () => {
-    if (lockModeRef.current === 'writer') {
-      void saveNow(true).finally(() => { void api.boardLock(boardId, clientId.current, 'release', true).catch(() => {}) })
-    }
-  }, [boardId, saveNow])
+  // Leaving the board flushes pending edits (the user-level lock itself stays held while browsing other boards).
+  useEffect(() => () => { if (lockModeRef.current === 'writer') void saveNow(true) }, [saveNow])
   useEffect(() => {
-    const flush = () => {
-      if (lockModeRef.current === 'writer') {
-        void saveNow(true)
-        void api.boardLock(boardId, clientId.current, 'release', true).catch(() => {})
-      }
-    }
+    const flush = () => { if (lockModeRef.current === 'writer') void saveNow(true) }
     window.addEventListener('pagehide', flush)
     return () => window.removeEventListener('pagehide', flush)
-  }, [boardId, saveNow])
-
-  // Heartbeat every 15s + on tab focus: keeps writer's lease alive, detects lock takeover, and auto-syncs read-only viewers.
-  useEffect(() => {
-    if (!loaded) return
-    let dead = false
-    const tick = async () => {
-      if (dead || lockModeRef.current === 'lost') return
-      try {
-        const res = await api.boardLock(boardId, clientId.current, 'heartbeat')
-        if (dead) return
-        setHolderIp(res.holder_ip || '')
-        const curRev = typeof boardRev.current === 'number' ? boardRev.current : -1
-        if (lockModeRef.current === 'writer') {
-          if (!res.owner || (curRev >= 0 && res.rev > curRev)) {
-            const dirty = !!lastSaved.current && JSON.stringify(serialize(nodesRef.current, edgesRef.current)) !== lastSaved.current
-            if (dirty) {
-              backupLocalBoard()
-              boardRev.current = 'conflict'
-              setSaveState('conflict')
-              setLockMode('lost')
-            } else {
-              setLockMode(res.locked ? 'readonly' : 'available')
-              if (curRev >= 0 && res.rev > curRev) {
-                const fresh = await api.getBoard(boardId)
-                if (!dead) applyServerBoard(fresh, false)
-              }
-              showToast('编辑权已被其他窗口接管，已自动切换为只读')
-            }
-          }
-        } else if (lockModeRef.current === 'readonly' || lockModeRef.current === 'available') {
-          setLockMode(res.locked ? 'readonly' : 'available')
-          if (curRev >= 0 && res.rev > curRev) {
-            const fresh = await api.getBoard(boardId)
-            if (!dead) applyServerBoard(fresh, false)
-          }
-        }
-      } catch { /* transient network error; try next tick */ }
-    }
-    const timer = setInterval(() => { void tick() }, 15000)
-    const onVis = () => { if (document.visibilityState === 'visible') void tick() }
-    document.addEventListener('visibilitychange', onVis)
-    return () => { dead = true; clearInterval(timer); document.removeEventListener('visibilitychange', onVis) }
-  }, [loaded, boardId, applyServerBoard, backupLocalBoard, showToast])
+  }, [saveNow])
 
   const acquireOrTakeover = useCallback(async (force: boolean) => {
-    if (force) {
-      const who = holderIp ? `（${holderIp === '127.0.0.1' ? '本机' : holderIp}）` : ''
-      if (!window.confirm(`该画板当前正在另一处编辑${who}，接管后对方将转为只读。确定接管编辑权吗？`)) return
-    }
     try {
-      const lock = await api.boardLock(boardId, clientId.current, force ? 'takeover' : 'acquire')
-      if (!lock.owner) {
-        setLockMode('readonly')
-        setHolderIp(lock.holder_ip || '')
-        showToast('其他窗口刚刚获取了编辑权', true)
+      const ok = await onTakeover(force)
+      if (!ok) {
+        if (!force) showToast('其他窗口刚刚获取了编辑权', true)
         return
       }
       const fresh = await api.getBoard(boardId)
       applyServerBoard(fresh, false)
-      setLockMode('writer')
       setSaveState('saved')
       showToast(force ? '已接管编辑权' : '已进入编辑模式')
     } catch (e) {
       showToast(`获取编辑权失败：${(e as Error).message}`, true)
     }
-  }, [boardId, holderIp, applyServerBoard, showToast])
+  }, [boardId, onTakeover, applyServerBoard, showToast])
 
   const saveConflictAsCopy = useCallback(async () => {
     setConflictSaving(true)
@@ -325,9 +291,9 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
       const d = new Date()
       const stamp = `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
       const copyName = `${(name.trim() || '画板').slice(0, 60)} (副本 ${stamp})`
-      const created = await api.createBoard(copyName)
+      const created = await api.createBoard(copyName, true)
       const payload = serialize(nodesRef.current, edgesRef.current)
-      await api.saveBoard(created.id, payload)
+      await api.saveBoard(created.id, payload, 0, false, true)
       try { localStorage.removeItem(`fc_backup_${boardId}`) } catch { /* ignore */ }
       location.hash = `#/b/${created.id}`
     } catch (e) {
@@ -339,13 +305,8 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
   const refreshAfterConflict = useCallback(async () => {
     setConflictSaving(true)
     try {
-      const [fresh, lock] = await Promise.all([
-        api.getBoard(boardId),
-        api.boardLock(boardId, clientId.current, 'acquire').catch(() => ({ owner: false, locked: true, holder_ip: '', rev: -1 })),
-      ])
+      const [fresh] = await Promise.all([api.getBoard(boardId), onRefreshLock()])
       applyServerBoard(fresh, false)
-      setLockMode(lock.owner ? 'writer' : 'readonly')
-      setHolderIp(lock.holder_ip || '')
       setSaveState('saved')
       showToast('已刷新为服务器最新版本')
     } catch (e) {
@@ -353,7 +314,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     } finally {
       setConflictSaving(false)
     }
-  }, [boardId, applyServerBoard, showToast])
+  }, [boardId, onRefreshLock, applyServerBoard, showToast])
 
   // Settings the admin switched off in config.json (model / resolution / count) are replaced by valid ones.
   useEffect(() => {
@@ -2333,21 +2294,21 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
             )}
             {lockMode === 'readonly' && (
               <button className="lock-pill locked" onClick={() => void acquireOrTakeover(true)}
-                      title={`画板正在另一处编辑${holderIp ? `（${holderIp === '127.0.0.1' ? '本机' : holderIp}）` : ''}，当前为只读模式（自动同步最新画面）。点击可接管编辑权`}>
-                <LockIcon size={13} /> 只读中 · 接管编辑
+                      title={`该用户正在另一处编辑${holderIp ? `（${holderIp === '127.0.0.1' ? '本机' : holderIp}）` : ''}，当前为访客只读模式（自动同步最新画面）。点击可接管编辑权`}>
+                <LockIcon size={13} /> 访客只读 · 接管编辑
               </button>
             )}
             {lockMode === 'available' && (
               <button className="lock-pill free" onClick={() => void acquireOrTakeover(false)}
-                      title="另一处已关闭编辑，点击可进入编辑模式">
-                <UnlockIcon size={13} /> 只读 · 点击编辑
+                      title="原编辑窗口已离开，点击可进入编辑模式">
+                <UnlockIcon size={13} /> 访客只读 · 点击编辑
               </button>
             )}
             {lockMode === 'lost' && (
               <span className="save error"><LockIcon size={13} /> 编辑权已变更</span>
             )}
           </Panel>
-          <Panel position="top-right" className="toolbar who"><UsageBadge /><CloudBadge /><UserMenu /></Panel>
+          <Panel position="top-right" className="toolbar who"><UsageBadge /><CloudBadge /><UserMenu readOnly={readOnly} /></Panel>
           {layersOpen && <LayersPanel nodes={nodes} onClose={() => setLayersOpen(false)} onFocus={focusNode} />}
           <Panel position="bottom-center" className="dock">
             {!readOnly ? (
@@ -2378,7 +2339,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
             ) : (
               <>
                 <span className="dock-lock-hint">
-                  <LockIcon size={14} /> {lockMode === 'available' ? '只读查看（可点击编辑）' : `只读查看中${holderIp ? ` · ${holderIp === '127.0.0.1' ? '本机' : holderIp} 编辑中` : ''}`}
+                  <LockIcon size={14} /> {lockMode === 'available' ? '访客只读（可点击进入编辑）' : `访客只读中${holderIp ? ` · ${holderIp === '127.0.0.1' ? '本机' : holderIp} 编辑中` : ''}`}
                 </span>
                 <span className="sep" />
                 <button onClick={fitAll} title="适应画面（F）">适应画面 <kbd>F</kbd></button>
@@ -2551,6 +2512,6 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
   )
 }
 
-export default function Board(props: { boardId: string; onBack: () => void }) {
+export default function Board(props: BoardProps) {
   return <ReactFlowProvider><BoardInner {...props} /></ReactFlowProvider>
 }

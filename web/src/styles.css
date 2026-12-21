@@ -48,6 +48,8 @@ textarea { width: 100%; resize: vertical; line-height: 1.45; }
 .board-name { width: 190px; font-weight: 600; }
 .save { font-size: 12px; color: var(--muted); padding: 0 4px; }
 .save.error { color: var(--danger); display: inline-flex; align-items: center; gap: 4px; }
+.user-chip.online { border-color: #d9770666; }
+.user-guest-tag { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; padding: 1px 6px; border-radius: 999px; background: #451a03aa; color: #fcd34d; border: 1px solid #d9770666; }
 .lock-pill { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 5px 11px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; }
 .lock-pill.locked { border-color: #d9770688; background: #451a0399; color: #fcd34d; }
 .lock-pill.locked:hover { background: #78350fcc; }

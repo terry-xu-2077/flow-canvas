@@ -11,7 +11,7 @@ const cached = (): UserInfo | null => {
 }
 
 /** The user pill with a small dropdown; the edit button opens a dialog for the name and the avatar. */
-export function UserMenu() {
+export function UserMenu({ readOnly = false }: { readOnly?: boolean }) {
   const [me, setMe] = useState<UserInfo | null>(cached)
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState(false)
@@ -70,11 +70,13 @@ export function UserMenu() {
               <strong>{me.name}</strong>
               <small title="用户 ID，改名后也不变">ID {me.id.slice(0, 8)}</small>
             </div>
-            <button className="icon up-edit" title="编辑名字和头像" onClick={startEdit}>
-              <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M11.2 2.3l2.5 2.5-8.4 8.4-3.2.7.7-3.2 8.4-8.4z" /><path d="M9.7 3.8l2.5 2.5" />
-              </svg>
-            </button>
+            {!readOnly && (
+              <button className="icon up-edit" title="编辑名字和头像" onClick={startEdit}>
+                <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M11.2 2.3l2.5 2.5-8.4 8.4-3.2.7.7-3.2 8.4-8.4z" /><path d="M9.7 3.8l2.5 2.5" />
+                </svg>
+              </button>
+            )}
           </div>
         </div>
       )}
