@@ -5,10 +5,10 @@ import {
   type Connection, type Edge, type EdgeChange, type NodeChange,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { api, assetUrl, downloadUrl, type JobInfo, type ModelInfo, type UpscaleInfo, type UpscaleOption } from './api'
+import { api, assetUrl, downloadUrl, type JobInfo, type LibraryItem, type ModelInfo, type UpscaleInfo, type UpscaleOption } from './api'
 import { CanvasContext } from './CanvasContext'
 import { canWriteSystemImageClipboard, clipNonceFromHtml, copyAssetImage, imageFromHtml, isClipHelpDismissed, markCopiedSystem, recallCopiedClip, rememberCopied, type CopiedImage } from './clipboard'
-import { AudioIcon, BananaIcon, BrandMark, CollectionIcon, CopyIcon, DownloadIcon, ImageIcon, LayersIcon, MarkIcon, SparkleIcon, TrashIcon, VideoIcon, WaveIcon, WhiteboardIcon } from './icons'
+import { AudioIcon, BananaIcon, BrandMark, CollectionIcon, CopyIcon, DownloadIcon, ImageIcon, LayersIcon, LockIcon, MarkIcon, SparkleIcon, TrashIcon, UnlockIcon, VideoIcon, WaveIcon, WhiteboardIcon } from './icons'
 import MarkupEditor from './MarkupEditor'
 import ComposeEditor from './ComposeEditor'
 import AudioEditor, { type AudioEditorSaveResult } from './AudioEditor'
@@ -67,6 +67,44 @@ type ContextMenuState =
   | { kind: 'node'; x: number; y: number; nodeId: string }
   | { kind: 'selection'; x: number; y: number }
 
+const VP_KEY = (id: string) => `fc_vp_${id}`
+function loadLocalViewport(id: string): { x: number; y: number; zoom: number } | null {
+  try {
+    const raw = localStorage.getItem(VP_KEY(id))
+    if (!raw) return null
+    const v = JSON.parse(raw)
+    if (v && typeof v.x === 'number' && typeof v.y === 'number' && typeof v.zoom === 'number') return v
+  } catch { /* ignore */ }
+  return null
+}
+function saveLocalViewport(id: string, vp: { x: number; y: number; zoom: number }) {
+  try { localStorage.setItem(VP_KEY(id), JSON.stringify(vp)) } catch { /* ignore */ }
+}
+function getTabClientId(): string {
+  try {
+    const existing = sessionStorage.getItem('fc_tab_id')
+    if (existing) return existing
+    const id = typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+    sessionStorage.setItem('fc_tab_id', id)
+    return id
+  } catch {
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  }
+}
+function hydrateNodes(raw: unknown[]): CanvasNode[] {
+  return (raw as CanvasNode[]).map(n => {
+    const width = n.width ?? (n.type === 'image' ? IMAGE_WIDTH : n.type === 'video' ? VIDEO_WIDTH : n.type === 'audio' ? AUDIO_WIDTH : n.type === 'agen' ? AGEN_WIDTH : n.type === 'refset' ? REFSET_WIDTH : GEN_WIDTH)
+    const height = n.height ?? (n.type === 'image' || n.type === 'video' ? Math.round((width * n.data.h) / n.data.w) : n.type === 'audio' ? AUDIO_HEIGHT : n.type === 'agen' ? AGEN_HEIGHT : n.type === 'refset' ? 220 : GEN_HEIGHT)
+    if (n.type === 'audio' && (height === 180 || height === 250)) return { ...n, width, height: AUDIO_HEIGHT } as CanvasNode
+    if (n.type === 'image' && width > 1000 && n.data.w && n.data.h) {
+      return { ...n, width: MAX_CARD_WIDTH, height: Math.round((MAX_CARD_WIDTH * n.data.h) / n.data.w) } as CanvasNode
+    }
+    return { ...n, width, height } as CanvasNode
+  })
+}
+
 function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }) {
   const rf = useReactFlow()
   const [nodes, setNodes, onNodesChange] = useNodesState<CanvasNode>([])
@@ -105,16 +143,40 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
   const [guides, setGuides] = useState<Guides>(NO_GUIDES)
   const nodesRef = useRef<CanvasNode[]>([])
   const edgesRef = useRef<Edge[]>([])
-  const viewportRef = useRef<unknown>({ x: 0, y: 0, zoom: 1 })
+  const viewportRef = useRef<{ x: number; y: number; zoom: number }>({ x: 0, y: 0, zoom: 1 })
   const lastSaved = useRef('')
   const boardRev = useRef<number | 'conflict' | null>(null)   // the revision this tab last loaded / saved
+  const clientId = useRef(getTabClientId())
+  const [lockMode, setLockMode] = useState<'loading' | 'writer' | 'readonly' | 'available' | 'lost'>('loading')
+  const lockModeRef = useRef(lockMode)
+  lockModeRef.current = lockMode
+  const [holderIp, setHolderIp] = useState('')
+  const [conflictSaving, setConflictSaving] = useState(false)
+  const readOnly = lockMode !== 'writer'
+  const readOnlyRef = useRef(readOnly)
+  readOnlyRef.current = readOnly
   const dragging = useRef(false)   // no autosave (serialising the whole board) while a node is being dragged
   const saveChain = useRef<Promise<void>>(Promise.resolve())
   const fileInput = useRef<HTMLInputElement>(null)
   nodesRef.current = nodes
   edgesRef.current = edges
 
-  // ---- load board + models
+  const applyServerBoard = useCallback((b: { name: string; data: any; rev?: number }, restoreViewport: boolean) => {
+    const d = b.data || {}
+    const loadedNodes = hydrateNodes(d.nodes || [])
+    const loadedEdges = (d.edges || []) as Edge[]
+    setName(b.name)
+    boardRev.current = typeof b.rev === 'number' ? b.rev : null
+    setNodes(loadedNodes)
+    setEdges(loadedEdges.map(e => ({ ...edgeBase, ...e })))
+    if (restoreViewport) {
+      const vp = loadLocalViewport(boardId) ?? d.viewport
+      if (vp) { viewportRef.current = vp; rf.setViewport(vp) }
+    }
+    lastSaved.current = JSON.stringify(serialize(loadedNodes, loadedEdges))
+  }, [boardId, rf, setEdges, setNodes])
+
+  // ---- load board + models + write lock (first opener writes, later openers are read-only)
   const loadModels = useCallback(() => {
     api.models().then(r => { setModels(r.models); setMaxCount(r.max_count); if (r.upscale) setUpscale(r.upscale); setModelError('') })
       .catch(e => setModelError(String(e.message || e)))
@@ -122,75 +184,180 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
   useEffect(() => { loadModels() }, [loadModels])
   useEffect(() => {
     let dead = false
-    api.getBoard(boardId).then(b => {
+    Promise.all([
+      api.getBoard(boardId),
+      api.boardLock(boardId, clientId.current, 'acquire').catch(() => ({ owner: true, locked: false, holder_ip: '', rev: -1 })),
+    ]).then(([b, lock]) => {
       if (dead) return
-      const d = b.data || {}
-      // Boards saved before nodes were resizable have no stored size: give them the default one.
-      const loadedNodes = ((d.nodes || []) as CanvasNode[]).map(n => {
-        const width = n.width ?? (n.type === 'image' ? IMAGE_WIDTH : n.type === 'video' ? VIDEO_WIDTH : n.type === 'audio' ? AUDIO_WIDTH : n.type === 'agen' ? AGEN_WIDTH : n.type === 'refset' ? REFSET_WIDTH : GEN_WIDTH)
-        const height = n.height ?? (n.type === 'image' || n.type === 'video' ? Math.round((width * n.data.h) / n.data.w) : n.type === 'audio' ? AUDIO_HEIGHT : n.type === 'agen' ? AGEN_HEIGHT : n.type === 'refset' ? 220 : GEN_HEIGHT)
-        // audio result cards still at an old default height (180 before the redesign, 250 after it) get the current one
-        if (n.type === 'audio' && (height === 180 || height === 250)) return { ...n, width, height: AUDIO_HEIGHT } as CanvasNode
-        // image cards that grew huge (older enlarge results) are brought back to a size that can be grabbed
-        if (n.type === 'image' && width > 1000 && n.data.w && n.data.h) {
-          return { ...n, width: MAX_CARD_WIDTH, height: Math.round((MAX_CARD_WIDTH * n.data.h) / n.data.w) } as CanvasNode
-        }
-        return { ...n, width, height } as CanvasNode
-      })
-      const loadedEdges = (d.edges || []) as Edge[]
-      setName(b.name)
-      boardRev.current = typeof b.rev === 'number' ? b.rev : null
-      setNodes(loadedNodes)
-      setEdges(loadedEdges.map(e => ({ ...edgeBase, ...e })))
-      if (d.viewport) { viewportRef.current = d.viewport; rf.setViewport(d.viewport) }
-      lastSaved.current = JSON.stringify(serialize(loadedNodes, loadedEdges, d.viewport ?? viewportRef.current))
+      applyServerBoard(b, true)
+      setLockMode(lock.owner ? 'writer' : 'readonly')
+      setHolderIp(lock.holder_ip || '')
       setLoaded(true)
-    }).catch(e => setLoadError(String(e.message || e)))
+    }).catch(e => { if (!dead) setLoadError(String(e.message || e)) })
     return () => { dead = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [boardId])
 
-  // ---- autosave (debounced; skips when nothing meaningful changed)
+  const backupLocalBoard = useCallback(() => {
+    try {
+      const payload = serialize(nodesRef.current, edgesRef.current)
+      localStorage.setItem(`fc_backup_${boardId}`, JSON.stringify({ name, savedAt: Date.now(), data: payload }))
+    } catch { /* ignore */ }
+  }, [boardId, name])
+
+  // ---- autosave (debounced; skips when nothing meaningful changed; only the lock holder writes)
   const saveNow = useCallback((keepalive = false) => {
     // Saves run one after another (each waits for the previous revision number), and stop for good once the server
     // says this board was changed from somewhere else: overwriting it would lose that work.
     saveChain.current = saveChain.current.then(async () => {
-      if (boardRev.current === 'conflict' || !lastSaved.current) return   // (no lastSaved: the board has not finished loading, never save the empty canvas)
-      const payload = serialize(nodesRef.current, edgesRef.current, viewportRef.current)
+      if (lockModeRef.current !== 'writer' || boardRev.current === 'conflict' || !lastSaved.current) return
+      const payload = serialize(nodesRef.current, edgesRef.current)
       const text = JSON.stringify(payload)
       if (text === lastSaved.current) return
       setSaveState('saving')
       try {
-        const res = await api.saveBoard(boardId, payload, boardRev.current ?? undefined, keepalive)
+        const res = await api.saveBoard(boardId, payload, boardRev.current ?? undefined, keepalive, clientId.current)
         if (typeof res.rev === 'number') boardRev.current = res.rev
         lastSaved.current = text
         setSaveState('saved')
       } catch (e) {
         if ((e as { status?: number }).status === 409) {
+          backupLocalBoard()
           boardRev.current = 'conflict'
           setSaveState('conflict')
-          showToast('这块画板已在别处被修改，请刷新页面后再编辑', true)
+          setLockMode('lost')
         } else setSaveState('error')
       }
     })
     return saveChain.current
-  }, [boardId, showToast])
+  }, [boardId, backupLocalBoard])
   useEffect(() => {
-    if (!loaded) return
+    if (!loaded || readOnly) return
     const t = setTimeout(() => { if (!dragging.current) void saveNow() }, 800)
     return () => clearTimeout(t)
-  }, [nodes, edges, loaded, saveNow])
-  // Leaving the board (back button, switching boards) must not lose what was changed in the last moments.
-  useEffect(() => () => { void saveNow() }, [saveNow])
+  }, [nodes, edges, loaded, readOnly, saveNow])
+  // Leaving the board (back button, switching boards, closing tab) flushes edits and releases the write lock.
+  useEffect(() => () => {
+    if (lockModeRef.current === 'writer') {
+      void saveNow(true).finally(() => { void api.boardLock(boardId, clientId.current, 'release', true).catch(() => {}) })
+    }
+  }, [boardId, saveNow])
   useEffect(() => {
-    const flush = () => { void saveNow(true) }
+    const flush = () => {
+      if (lockModeRef.current === 'writer') {
+        void saveNow(true)
+        void api.boardLock(boardId, clientId.current, 'release', true).catch(() => {})
+      }
+    }
     window.addEventListener('pagehide', flush)
     return () => window.removeEventListener('pagehide', flush)
-  }, [saveNow])
+  }, [boardId, saveNow])
+
+  // Heartbeat every 15s + on tab focus: keeps writer's lease alive, detects lock takeover, and auto-syncs read-only viewers.
+  useEffect(() => {
+    if (!loaded) return
+    let dead = false
+    const tick = async () => {
+      if (dead || lockModeRef.current === 'lost') return
+      try {
+        const res = await api.boardLock(boardId, clientId.current, 'heartbeat')
+        if (dead) return
+        setHolderIp(res.holder_ip || '')
+        const curRev = typeof boardRev.current === 'number' ? boardRev.current : -1
+        if (lockModeRef.current === 'writer') {
+          if (!res.owner || (curRev >= 0 && res.rev > curRev)) {
+            const dirty = !!lastSaved.current && JSON.stringify(serialize(nodesRef.current, edgesRef.current)) !== lastSaved.current
+            if (dirty) {
+              backupLocalBoard()
+              boardRev.current = 'conflict'
+              setSaveState('conflict')
+              setLockMode('lost')
+            } else {
+              setLockMode(res.locked ? 'readonly' : 'available')
+              if (curRev >= 0 && res.rev > curRev) {
+                const fresh = await api.getBoard(boardId)
+                if (!dead) applyServerBoard(fresh, false)
+              }
+              showToast('编辑权已被其他窗口接管，已自动切换为只读')
+            }
+          }
+        } else if (lockModeRef.current === 'readonly' || lockModeRef.current === 'available') {
+          setLockMode(res.locked ? 'readonly' : 'available')
+          if (curRev >= 0 && res.rev > curRev) {
+            const fresh = await api.getBoard(boardId)
+            if (!dead) applyServerBoard(fresh, false)
+          }
+        }
+      } catch { /* transient network error; try next tick */ }
+    }
+    const timer = setInterval(() => { void tick() }, 15000)
+    const onVis = () => { if (document.visibilityState === 'visible') void tick() }
+    document.addEventListener('visibilitychange', onVis)
+    return () => { dead = true; clearInterval(timer); document.removeEventListener('visibilitychange', onVis) }
+  }, [loaded, boardId, applyServerBoard, backupLocalBoard, showToast])
+
+  const acquireOrTakeover = useCallback(async (force: boolean) => {
+    if (force) {
+      const who = holderIp ? `（${holderIp === '127.0.0.1' ? '本机' : holderIp}）` : ''
+      if (!window.confirm(`该画板当前正在另一处编辑${who}，接管后对方将转为只读。确定接管编辑权吗？`)) return
+    }
+    try {
+      const lock = await api.boardLock(boardId, clientId.current, force ? 'takeover' : 'acquire')
+      if (!lock.owner) {
+        setLockMode('readonly')
+        setHolderIp(lock.holder_ip || '')
+        showToast('其他窗口刚刚获取了编辑权', true)
+        return
+      }
+      const fresh = await api.getBoard(boardId)
+      applyServerBoard(fresh, false)
+      setLockMode('writer')
+      setSaveState('saved')
+      showToast(force ? '已接管编辑权' : '已进入编辑模式')
+    } catch (e) {
+      showToast(`获取编辑权失败：${(e as Error).message}`, true)
+    }
+  }, [boardId, holderIp, applyServerBoard, showToast])
+
+  const saveConflictAsCopy = useCallback(async () => {
+    setConflictSaving(true)
+    try {
+      const d = new Date()
+      const stamp = `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+      const copyName = `${(name.trim() || '画板').slice(0, 60)} (副本 ${stamp})`
+      const created = await api.createBoard(copyName)
+      const payload = serialize(nodesRef.current, edgesRef.current)
+      await api.saveBoard(created.id, payload)
+      try { localStorage.removeItem(`fc_backup_${boardId}`) } catch { /* ignore */ }
+      location.hash = `#/b/${created.id}`
+    } catch (e) {
+      showToast(`另存为失败：${(e as Error).message}`, true)
+      setConflictSaving(false)
+    }
+  }, [boardId, name, showToast])
+
+  const refreshAfterConflict = useCallback(async () => {
+    setConflictSaving(true)
+    try {
+      const [fresh, lock] = await Promise.all([
+        api.getBoard(boardId),
+        api.boardLock(boardId, clientId.current, 'acquire').catch(() => ({ owner: false, locked: true, holder_ip: '', rev: -1 })),
+      ])
+      applyServerBoard(fresh, false)
+      setLockMode(lock.owner ? 'writer' : 'readonly')
+      setHolderIp(lock.holder_ip || '')
+      setSaveState('saved')
+      showToast('已刷新为服务器最新版本')
+    } catch (e) {
+      showToast(`刷新失败：${(e as Error).message}`, true)
+    } finally {
+      setConflictSaving(false)
+    }
+  }, [boardId, applyServerBoard, showToast])
 
   // Settings the admin switched off in config.json (model / resolution / count) are replaced by valid ones.
   useEffect(() => {
-    if (!loaded || !models.length) return
+    if (!loaded || !models.length || readOnly) return
     setNodes(ns => {
       let changed = false
       const next = ns.map(n => {
@@ -247,6 +414,11 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
 
   // With alignment on, a single node being dragged snaps to the edges/centres of the others (guide lines shown).
   const handleNodesChange = useCallback((changes: NodeChange<CanvasNode>[]) => {
+    if (readOnlyRef.current) {
+      const allowed = changes.filter(c => c.type === 'select' || c.type === 'dimensions')
+      if (allowed.length) onNodesChange(allowed)
+      return
+    }
     if (snapOn) {
       // the drop itself arrives as a (dragging: false) position change, so it has to be snapped too
       const moves = changes.filter((c): c is Extract<NodeChange<CanvasNode>, { type: 'position' }> => c.type === 'position' && !!c.position)
@@ -266,10 +438,12 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
 
   // ---- node helpers
   const patchNode = useCallback((id: string, patch: Record<string, unknown>) => {
+    if (readOnlyRef.current) return
     setNodes(ns => ns.map(n => (n.id === id ? ({ ...n, data: { ...n.data, ...patch } } as CanvasNode) : n)))
   }, [setNodes])
 
   const editSlots = useCallback((id: string, fn: (slots: Slot[]) => Slot[]) => {
+    if (readOnlyRef.current) return
     setNodes(ns => {
       const old = ns.find(n => n.id === id && n.type === 'refset') as RefsetNodeType | undefined
       if (!old) return ns
@@ -639,11 +813,29 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     if (mountedRef.current && errs.length) showToast(`上传失败（${errs.length} 张）：${errs[0]}`, true)
   }, [rf, setNodes, showToast])
 
-  // an image that already exists on the server (recycle bin) goes onto the canvas without uploading
-  const placeAsset = useCallback((item: { asset: string; w: number; h: number }) => {
+  // an image that already exists on the server (recycle bin) goes onto the canvas without uploading,
+  // carrying back its generation parameters so "生成同款" / parameter inspection still work.
+  const placeAsset = useCallback((item: LibraryItem) => {
+    if (readOnlyRef.current) { showToast('当前为只读模式，请先解锁或接管编辑', true); return }
     const base = rf.screenToFlowPosition({ x: window.innerWidth / 2 - 140, y: window.innerHeight / 2 - 100 })
     const spot = findFree(nodesRef.current, base.x, base.y, IMAGE_WIDTH, imgHeight(item.w, item.h) + 40)
-    setNodes(ns => [...ns, newImageNode(item.asset, item.w, item.h, spot.x, spot.y)])
+    const genSpec: ImageGenSpec | undefined = (item.model || item.prompt) ? {
+      kind: 'image',
+      model: item.model || '',
+      prompt: item.prompt || '',
+      ratio: item.ratio || '16:9',
+      size: item.size || '2K',
+      ...(item.quality ? { quality: item.quality } : {}),
+      refs: item.refs || [],
+      ...(item.ref_metas?.length ? { refMetas: item.ref_metas } : {}),
+    } : undefined
+    const node = newImageNode(item.asset, item.w, item.h, spot.x, spot.y, item.prompt)
+    if (genSpec) node.data = { ...node.data, genSpec }
+    setNodes(ns => [...ns.map(n => (n.selected ? { ...n, selected: false } : n)), { ...node, selected: true } as CanvasNode])
+    setLibOpen(false)
+    requestAnimationFrame(() => {
+      void rf.fitView({ nodes: [{ id: node.id }], duration: 250, padding: 0.6, maxZoom: 1 })
+    })
     showToast('已放到画布')
   }, [rf, setNodes, showToast])
 
@@ -713,6 +905,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
 
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
+      if (readOnlyRef.current) return
       const t = e.target as HTMLElement | null
       if (t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.isContentEditable)) return
       const cd = e.clipboardData
@@ -811,8 +1004,16 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null
       if (t && (['TEXTAREA', 'INPUT', 'SELECT'].includes(t.tagName) || t.isContentEditable)) return
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'z') { e.preventDefault(); undoDelete(); return }
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'd') {
+      const k = e.key.toLowerCase()
+      if (k === 'escape') { setPreviewId(null); setClipHelpOpen(false); setDropMenu(null); setCtxMenu(null); return }
+      if (previewId || audioEditId || clipHelpOpen) return
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (k === 'f') { e.preventDefault(); fitAll(); return }
+        if (k === 'l') { e.preventDefault(); setLayersOpen(o => !o); return }
+      }
+      if (readOnlyRef.current) return
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && k === 'z') { e.preventDefault(); undoDelete(); return }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && k === 'd') {
         const ids = nodesRef.current.filter(n =>
           n.selected && (
             n.type === 'gen' || n.type === 'agen' || n.type === 'vgen'
@@ -823,17 +1024,12 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
         return
       }
       if (e.ctrlKey || e.metaKey || e.altKey) return
-      const k = e.key.toLowerCase()
-      if (k === 'escape') { setPreviewId(null); setClipHelpOpen(false); setDropMenu(null); setCtxMenu(null); return }
-      if (previewId || audioEditId || clipHelpOpen) return
       if (k === 'a') { e.preventDefault(); addGenCard() }
       else if (k === 'u') { e.preventDefault(); uploadAtRef.current = undefined; fileInput.current?.click() }
       else if (k === 'r') { e.preventDefault(); addRefset() }
       else if (k === 'v') { e.preventDefault(); addVideoCard() }
       else if (k === 's') { e.preventDefault(); addAudioCard() }
       else if (k === 'w') { e.preventDefault(); void addWhiteboard() }
-      else if (k === 'f') { e.preventDefault(); fitAll() }
-      else if (k === 'l') { e.preventDefault(); setLayersOpen(o => !o) }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -1734,6 +1930,11 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
 
   // While a box-select is being dragged, React Flow also selects the lines between the boxed nodes; ignore that.
   const handleEdgesChange = useCallback((changes: EdgeChange[]) => {
+    if (readOnlyRef.current) {
+      const allowed = changes.filter(c => c.type === 'select')
+      if (allowed.length) onEdgesChange(marqueeStart.current ? allowed.filter(c => !c.selected) : allowed)
+      return
+    }
     onEdgesChange(marqueeStart.current ? changes.filter(c => !(c.type === 'select' && c.selected)) : changes)
   }, [onEdgesChange])
 
@@ -1748,6 +1949,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
 
   // One request per card at a time: the button answers at once ("提交中…") and a second click while it is on its way is ignored
   const once = useCallback((run: (id: string) => Promise<void>) => async (genId: string) => {
+    if (readOnlyRef.current) return
     if (submittingRef.current.has(genId)) return
     submittingRef.current.add(genId)
     setSubmitting(new Set(submittingRef.current))
@@ -1951,7 +2153,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
             icon: d.compose ? <LayersIcon /> : <MarkIcon />,
             onClick: () => editImage(node.id),
           },
-          { label: '下载', icon: <DownloadIcon />, href: downloadUrl(d.assetId) },
+          { label: '下载', icon: <DownloadIcon />, href: downloadUrl(d.assetId, d.prompt || d.label) },
           { label: '作为参考', icon: <BananaIcon />, onClick: () => continueFrom([node.id]) },
           ...(canRecreate ? [{ label: '生成同款', icon: <SparkleIcon />, onClick: () => recreateFrom(node.id) }] : []),
           {
@@ -1974,7 +2176,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
         }
         items.push(
           { label: '复制卡片', icon: <CopyIcon />, shortcut: 'Ctrl+D', onClick: () => duplicate(node.id) },
-          { label: '下载', icon: <DownloadIcon />, href: downloadUrl(node.data.assetId) },
+          { label: '下载', icon: <DownloadIcon />, href: downloadUrl(node.data.assetId, node.data.prompt || node.data.label) },
           { sep: true },
         )
       }
@@ -1990,7 +2192,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
         }
         items.push(
           { label: '复制卡片', icon: <CopyIcon />, shortcut: 'Ctrl+D', onClick: () => duplicate(node.id) },
-          { label: '下载', icon: <DownloadIcon />, href: downloadUrl(node.data.assetId) },
+          { label: '下载', icon: <DownloadIcon />, href: downloadUrl(node.data.assetId, node.data.text || node.data.fileName || node.data.label) },
           { sep: true },
         )
       }
@@ -2059,6 +2261,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
 
   const onDrop = (e: React.DragEvent) => {
     e.preventDefault()
+    if (readOnlyRef.current) return
     const files = Array.from(e.dataTransfer.files)
     if (files.length) placeImages(files, rf.screenToFlowPosition({ x: e.clientX, y: e.clientY }), { x: e.clientX, y: e.clientY })
   }
@@ -2068,11 +2271,11 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
   return (
     <CanvasContext.Provider value={actions}>
       <div
-        className={bundle ? 'board lifting' : 'board'}
+        className={`board${bundle ? ' lifting' : ''}${readOnly ? ' readonly' : ''}`}
         onDrop={onDrop}
         onDragOver={e => e.preventDefault()}
         onPointerDownCapture={e => { if (e.button === 2) rightDown.current = { x: e.clientX, y: e.clientY } }}
-        onContextMenu={onBoardContextMenu}
+        onContextMenu={readOnly ? e => e.preventDefault() : onBoardContextMenu}
       >
         <ReactFlow
           nodes={nodes} edges={shownEdges} nodeTypes={nodeTypes} edgeTypes={edgeTypes}
@@ -2084,16 +2287,17 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
               getSelection()?.removeAllRanges()
             }
           }}
-          onConnect={onConnect} onConnectStart={onConnectStart} onConnectEnd={onConnectEnd} isValidConnection={isValidConnection}
+          nodesDraggable={!readOnly} nodesConnectable={!readOnly}
+          onConnect={readOnly ? undefined : onConnect} onConnectStart={readOnly ? undefined : onConnectStart} onConnectEnd={readOnly ? undefined : onConnectEnd} isValidConnection={isValidConnection}
           onMoveStart={() => setCtxMenu(null)}
-          onMoveEnd={(_e, vp) => { viewportRef.current = vp; void saveNow() }}
-          onNodeContextMenu={onNodeContextMenu}
-          onSelectionContextMenu={onSelectionContextMenu}
+          onMoveEnd={(_e, vp) => { viewportRef.current = vp; saveLocalViewport(boardId, vp) }}
+          onNodeContextMenu={readOnly ? undefined : onNodeContextMenu}
+          onSelectionContextMenu={readOnly ? undefined : onSelectionContextMenu}
           minZoom={0.1} maxZoom={2} selectionOnDrag selectionMode={SelectionMode.Partial} panOnDrag={[1, 2]} panActivationKeyCode="Space"
           selectionKeyCode={null} multiSelectionKeyCode={['Shift', 'Meta', 'Control']}
           onSelectionStart={e => { marqueeStart.current = { x: e.clientX, y: e.clientY } }} onSelectionEnd={onSelectionEnd}
-          elevateEdgesOnSelect onDelete={onDeleted}
-          deleteKeyCode={['Delete', 'Backspace']} proOptions={{ hideAttribution: true }}
+          elevateEdgesOnSelect onDelete={readOnly ? undefined : onDeleted}
+          deleteKeyCode={readOnly ? null : ['Delete', 'Backspace']} proOptions={{ hideAttribution: true }}
           colorMode="dark" fitView={false}
         >
           <Background variant={BackgroundVariant.Dots} gap={22} size={1.4} />
@@ -2122,35 +2326,71 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
           <MiniMap pannable zoomable nodeStrokeWidth={2} />
           <Panel position="top-left" className="toolbar">
             <button className="brand-btn" onClick={onBack} title="返回画板列表"><BrandMark size={32} /></button>
-            <input className="board-name" value={name} onChange={e => setName(e.target.value)}
-                   onBlur={() => { if (name.trim()) api.renameBoard(boardId, name.trim()).catch(e => showToast(`重命名失败：${(e as Error).message}`, true)) }} />
-            <span className={`save ${saveState}`}>{saveState === 'saved' ? '已保存' : saveState === 'saving' ? '保存中…' : saveState === 'conflict' ? '已在别处修改，请刷新' : '保存失败'}</span>
+            <input className="board-name" value={name} readOnly={readOnly} onChange={e => !readOnly && setName(e.target.value)}
+                   onBlur={() => { if (!readOnly && name.trim()) api.renameBoard(boardId, name.trim()).catch(e => showToast(`重命名失败：${(e as Error).message}`, true)) }} />
+            {lockMode === 'writer' && (
+              <span className={`save ${saveState}`}>{saveState === 'saved' ? '已保存' : saveState === 'saving' ? '保存中…' : saveState === 'conflict' ? '编辑冲突' : '保存失败'}</span>
+            )}
+            {lockMode === 'readonly' && (
+              <button className="lock-pill locked" onClick={() => void acquireOrTakeover(true)}
+                      title={`画板正在另一处编辑${holderIp ? `（${holderIp === '127.0.0.1' ? '本机' : holderIp}）` : ''}，当前为只读模式（自动同步最新画面）。点击可接管编辑权`}>
+                <LockIcon size={13} /> 只读中 · 接管编辑
+              </button>
+            )}
+            {lockMode === 'available' && (
+              <button className="lock-pill free" onClick={() => void acquireOrTakeover(false)}
+                      title="另一处已关闭编辑，点击可进入编辑模式">
+                <UnlockIcon size={13} /> 只读 · 点击编辑
+              </button>
+            )}
+            {lockMode === 'lost' && (
+              <span className="save error"><LockIcon size={13} /> 编辑权已变更</span>
+            )}
           </Panel>
           <Panel position="top-right" className="toolbar who"><UsageBadge /><CloudBadge /><UserMenu /></Panel>
           {layersOpen && <LayersPanel nodes={nodes} onClose={() => setLayersOpen(false)} onFocus={focusNode} />}
           <Panel position="bottom-center" className="dock">
-            <button className="primary" onClick={() => addGenCard()} disabled={!models.length} title="新建图片生成卡片（A）">
-              <BananaIcon /> 图片生成 <kbd>A</kbd>
-            </button>
-            <button onClick={() => addVideoCard()} title="新建视频生成卡片（V）：用小云雀 / LibTV / Lovart 生成视频，可连图作为首帧、尾帧或参考图">
-              <VideoIcon /> 视频生成 <kbd>V</kbd>
-            </button>
-            <button onClick={() => addAudioCard()} title="新建音频生成卡片（S）：使用本地 Qwen3-TTS / Breeze TTS 2 生成语音，支持变速变调编辑">
-              <AudioIcon /> 音频生成 <kbd>S</kbd>
-            </button>
-            <button onClick={() => addRefset()} title="新建参考集合（R）：把多张参考图放在一起，连给任意图片生成卡片">
-              <CollectionIcon /> 参考集合 <kbd>R</kbd>
-            </button>
-            <button onClick={() => void addWhiteboard()} title="新建白板（W）：可涂鸦、写字的空白画布卡片">
-              <WhiteboardIcon /> 白板 <kbd>W</kbd>
-            </button>
-            <span className="sep" />
-            <button onClick={fitAll} title="适应画面（F）">适应画面 <kbd>F</kbd></button>
-            <button className={layersOpen ? 'on' : ''} onClick={() => setLayersOpen(o => !o)} title="图层（L）">图层 <kbd>L</kbd></button>
-            <span className="sep" />
-            <button className={libOpen ? 'on' : ''} onClick={() => setLibOpen(true)} title="回收站：之前生成和上传的内容，可下载或再次放到画布上（会不定期清理）">
-              回收站{busyUploads ? `（${busyUploads}）` : ''}
-            </button>
+            {!readOnly ? (
+              <>
+                <button className="primary" onClick={() => addGenCard()} disabled={!models.length} title="新建图片生成卡片（A）">
+                  <BananaIcon /> 图片生成 <kbd>A</kbd>
+                </button>
+                <button onClick={() => addVideoCard()} title="新建视频生成卡片（V）：用小云雀 / LibTV / Lovart 生成视频，可连图作为首帧、尾帧或参考图">
+                  <VideoIcon /> 视频生成 <kbd>V</kbd>
+                </button>
+                <button onClick={() => addAudioCard()} title="新建音频生成卡片（S）：使用本地 Qwen3-TTS / Breeze TTS 2 生成语音，支持变速变调编辑">
+                  <AudioIcon /> 音频生成 <kbd>S</kbd>
+                </button>
+                <button onClick={() => addRefset()} title="新建参考集合（R）：把多张参考图放在一起，连给任意图片生成卡片">
+                  <CollectionIcon /> 参考集合 <kbd>R</kbd>
+                </button>
+                <button onClick={() => void addWhiteboard()} title="新建白板（W）：可涂鸦、写字的空白画布卡片">
+                  <WhiteboardIcon /> 白板 <kbd>W</kbd>
+                </button>
+                <span className="sep" />
+                <button onClick={fitAll} title="适应画面（F）">适应画面 <kbd>F</kbd></button>
+                <button className={layersOpen ? 'on' : ''} onClick={() => setLayersOpen(o => !o)} title="图层（L）">图层 <kbd>L</kbd></button>
+                <span className="sep" />
+                <button className={libOpen ? 'on' : ''} onClick={() => setLibOpen(true)} title="回收站：之前生成和上传的内容，可下载或再次放到画布上（会不定期清理）">
+                  回收站{busyUploads ? `（${busyUploads}）` : ''}
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="dock-lock-hint">
+                  <LockIcon size={14} /> {lockMode === 'available' ? '只读查看（可点击编辑）' : `只读查看中${holderIp ? ` · ${holderIp === '127.0.0.1' ? '本机' : holderIp} 编辑中` : ''}`}
+                </span>
+                <span className="sep" />
+                <button onClick={fitAll} title="适应画面（F）">适应画面 <kbd>F</kbd></button>
+                <button className={layersOpen ? 'on' : ''} onClick={() => setLayersOpen(o => !o)} title="图层（L）">图层 <kbd>L</kbd></button>
+                <span className="sep" />
+                {lockMode === 'available' ? (
+                  <button className="primary" onClick={() => void acquireOrTakeover(false)}><UnlockIcon size={14} /> 进入编辑</button>
+                ) : (
+                  <button onClick={() => void acquireOrTakeover(true)}><LockIcon size={14} /> 接管编辑</button>
+                )}
+              </>
+            )}
             <input ref={fileInput} type="file" accept="image/*" multiple hidden
                    onChange={e => { const at = uploadAtRef.current; uploadAtRef.current = undefined; placeImages(Array.from(e.target.files ?? []), at); e.target.value = '' }} />
           </Panel>
@@ -2166,7 +2406,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
           </div>
         )}
         {libOpen && <Library onClose={closeLib} onPlace={placeAsset} onPreview={setPreviewId} />}
-        {selBar && (
+        {!readOnly && selBar && (
           <div className="selbar selbar-float" style={{ left: selBar.left, top: selBar.top }}>
             已选 {selectedImages.length} 张图
             <button className="primary" onClick={() => continueFrom(selectedImages.map(n => n.id))}
@@ -2200,9 +2440,10 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
                 </button>
               )
             })()}
-            {selectedImages.length === 1 ? (
-              <a className="btn" href={downloadUrl((selectedImages[0] as ImageNodeType).data.assetId)} title="下载原图">下载</a>
-            ) : (
+            {selectedImages.length === 1 ? (() => {
+              const selImg = selectedImages[0] as ImageNodeType
+              return <a className="btn" href={downloadUrl(selImg.data.assetId, selImg.data.prompt || selImg.data.label)} title="下载原图">下载</a>
+            })() : (
               <>
                 <button onClick={() => mergeIntoRefset(selectedImages.map(n => n.id))} title="把选中的图放进一个参考集合，之后可一次连给多个图片生成卡片">
                   <CollectionIcon />合并为集合
@@ -2215,7 +2456,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
             )}
           </div>
         )}
-        {audioBar && (
+        {!readOnly && audioBar && (
           <div className="selbar selbar-float" style={{ left: audioBar.left, top: audioBar.top }}>
             <button className="primary" onClick={() => editAudio(audioBar.node.id)} title="打开配音变速变调工作台（PR 时间重映射）">
               <WaveIcon />{audioBar.node.data.audioEdit ? '再次编辑' : '编辑音频'}
@@ -2225,7 +2466,7 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
                 <SparkleIcon />生成同款
               </button>
             )}
-            <a className="btn" href={downloadUrl(audioBar.node.data.assetId)} title="下载音频">下载</a>
+            <a className="btn" href={downloadUrl(audioBar.node.data.assetId, audioBar.node.data.text || audioBar.node.data.fileName || audioBar.node.data.label)} title="下载音频">下载</a>
           </div>
         )}
         {markupNode && markupFor && (
@@ -2278,10 +2519,31 @@ function BoardInner({ boardId, onBack }: { boardId: string; onBack: () => void }
           />
         )}
         {clipHelpOpen && <ClipboardHelpModal onClose={() => setClipHelpOpen(false)} />}
-        {previewId && (
-          <div className="lightbox" onClick={() => setPreviewId(null)}>
-            <img src={assetUrl(previewId)} alt="" />
-            <a href={downloadUrl(previewId)} onClick={e => e.stopPropagation()}>下载原图</a>
+        {previewId && (() => {
+          const pn = nodes.find(n => (n.type === 'image' || n.type === 'video' || n.type === 'audio') && n.data.assetId === previewId)
+          const pname = pn?.type === 'audio' ? (pn.data.text || pn.data.fileName || pn.data.label) : (pn?.type === 'image' || pn?.type === 'video') ? (pn.data.prompt || pn.data.label) : undefined
+          return (
+            <div className="lightbox" onClick={() => setPreviewId(null)}>
+              <img src={assetUrl(previewId)} alt="" />
+              <a href={downloadUrl(previewId, pname)} onClick={e => e.stopPropagation()}>下载原图</a>
+            </div>
+          )
+        })()}
+        {lockMode === 'lost' && (
+          <div className="modal-back">
+            <div className="modal wide" onMouseDown={e => e.stopPropagation()}>
+              <strong><LockIcon size={16} /> 画板编辑权已变更，当前改动未保存</strong>
+              <p className="conflict-msg">
+                这块画板在另一处{holderIp ? `（${holderIp === '127.0.0.1' ? '本机' : holderIp}）` : ''}被修改或接管了编辑权。
+                为避免覆盖对方的内容，当前页面已停止保存，你刚才的改动仍安全保留在当前页面中。
+              </p>
+              <div className="modal-actions">
+                <button type="button" disabled={conflictSaving} onClick={() => void refreshAfterConflict()}>放弃本地改动并刷新</button>
+                <button type="button" className="primary" disabled={conflictSaving} onClick={() => void saveConflictAsCopy()}>
+                  {conflictSaving ? '正在另存…' : '另存为新画板（推荐）'}
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </div>

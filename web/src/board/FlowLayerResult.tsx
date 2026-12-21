@@ -115,7 +115,7 @@ export function FlowLayerResult({ id, data, layers, selected }: {
                 </button>
                 <img src={assetUrl(layer.id, 96)} alt="" draggable={false} />
                 <span>{layer.label}</span>
-                <a href={downloadUrl(layer.id)} aria-label={`下载${layer.label}`} title="下载图层"><DownloadIcon /></a>
+                <a href={downloadUrl(layer.id, layer.label)} aria-label={`下载${layer.label}`} title="下载图层"><DownloadIcon /></a>
               </li>
             ))}
           </ul>

@@ -47,7 +47,16 @@ textarea { width: 100%; resize: vertical; line-height: 1.45; }
   border-radius: 12px; padding: 6px 8px; }
 .board-name { width: 190px; font-weight: 600; }
 .save { font-size: 12px; color: var(--muted); padding: 0 4px; }
-.save.error { color: var(--danger); }
+.save.error { color: var(--danger); display: inline-flex; align-items: center; gap: 4px; }
+.lock-pill { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 5px 11px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; }
+.lock-pill.locked { border-color: #d9770688; background: #451a0399; color: #fcd34d; }
+.lock-pill.locked:hover { background: #78350fcc; }
+.lock-pill.free { border-color: #22c55e88; background: #052e1699; color: #86efac; }
+.lock-pill.free:hover { background: #14532dcc; }
+.dock-lock-hint { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #fcd34d; padding: 0 6px; }
+.conflict-msg { margin: 8px 0 4px; font-size: 13px; line-height: 1.6; color: var(--muted); }
+.board.readonly .gen-go, .board.readonly .vgen-go, .board.readonly .agen-go,
+.board.readonly .slot-del, .board.readonly .refset-add, .board.readonly .node-del { opacity: 0.45; pointer-events: none; }
 .empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center;
   color: var(--muted); line-height: 1.9; pointer-events: none; }
 
@@ -638,11 +647,12 @@ button.up-edit:hover { background: #ffffff12; color: #dfe6ee; }
 .lib-item { position: relative; aspect-ratio: 1; border-radius: 12px; overflow: hidden; background: #12151a; border: 1px solid var(--line); }
 .lib-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .lib-size { position: absolute; left: 8px; bottom: 8px; font-size: 11px; padding: 1px 6px; border-radius: 6px; background: #000a; color: #dfe5ec; }
-.lib-actions { position: absolute; inset: auto 0 0 0; display: flex; gap: 6px; justify-content: center; padding: 28px 8px 10px;
+.lib-del-tag { position: absolute; left: 8px; top: 8px; font-size: 11px; padding: 1px 6px; border-radius: 6px; background: #7f1d1dcc; color: #fecaca; border: 1px solid #ef444466; }
+.lib-actions { position: absolute; inset: auto 0 0 0; display: flex; gap: 5px; justify-content: center; padding: 28px 6px 10px;
   background: linear-gradient(transparent, #000c); opacity: 0; transition: opacity .15s; }
 .lib-item:hover .lib-actions { opacity: 1; }
 .lib-item:hover .lib-size { opacity: 0; }
-.lib-actions .btn, .lib-actions button { padding: 5px 12px; border-radius: 999px; font-size: 13px; text-decoration: none; }
+.lib-actions .btn, .lib-actions button { padding: 4px 9px; border-radius: 999px; font-size: 12px; line-height: 1.3; white-space: nowrap; text-decoration: none; }
 .lib-actions a.btn { display: inline-flex; align-items: center; background: var(--panel2); border: 1px solid var(--line); color: var(--text); }
 .lib-actions a.btn:hover { border-color: #5a6676; }
 .lib-note { padding: 8px 18px; font-size: 12.5px; color: #f2d98a; background: #f2d98a14; border-bottom: 1px solid var(--line); }

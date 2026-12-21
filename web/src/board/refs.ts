@@ -55,10 +55,9 @@ export function prepareRefs(node: GenNodeType | VGenNodeType, nodes: CanvasNode[
   return { refs, refMetas, prompt, dropped }
 }
 
-export function serialize(nodes: CanvasNode[], edges: Edge[], viewport: unknown) {
+export function serialize(nodes: CanvasNode[], edges: Edge[]) {
   return {
     nodes: nodes.map(n => ({ id: n.id, type: n.type, position: n.position, width: n.width, height: n.height, data: n.data })),
     edges: edges.map(e => ({ id: e.id, source: e.source, target: e.target, className: e.className })),
-    viewport,
   }
 }

@@ -6,11 +6,12 @@ import re
 import sqlite3
 import asyncio
 import json
+import threading
 import time
 import uuid
 from urllib.parse import quote
 from contextlib import asynccontextmanager
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -94,6 +95,77 @@ class BoardBody(BaseModel):
     name: Optional[str] = Field(default=None, max_length=80)
     data: Optional[dict] = None
     base_rev: Optional[int] = None   # the revision this client loaded; a newer one saved elsewhere is not overwritten
+    client_id: Optional[str] = Field(default=None, max_length=120)
+
+
+class LockBody(BaseModel):
+    client_id: str = Field(min_length=1, max_length=120)
+    action: Literal["acquire", "heartbeat", "takeover", "release"] = "acquire"
+
+
+class BoardLocks:
+    """In-memory per-board write lease: first tab to open gets write access; later tabs open read-only until released or taken over."""
+    def __init__(self, ttl: float = 45.0):
+        self.ttl = ttl
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _active(self, key: tuple[str, str], now: float) -> Optional[dict[str, Any]]:
+        entry = self._entries.get(key)
+        if entry and entry["expires"] <= now:
+            del self._entries[key]
+            return None
+        return entry
+
+    def acquire(self, user: str, board_id: str, client_id: str, ip: str, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        key = (user, board_id)
+        with self._lock:
+            cur = self._active(key, now)
+            if cur is None or cur["client_id"] == client_id or force:
+                self._entries[key] = {"client_id": client_id, "ip": ip, "expires": now + self.ttl}
+                return {"owner": True, "locked": False, "holder_ip": ip}
+            return {"owner": False, "locked": True, "holder_ip": cur["ip"]}
+
+    def heartbeat(self, user: str, board_id: str, client_id: str, ip: str) -> dict[str, Any]:
+        now = time.monotonic()
+        key = (user, board_id)
+        with self._lock:
+            cur = self._active(key, now)
+            if cur is None:
+                return {"owner": False, "locked": False, "holder_ip": ""}
+            if cur["client_id"] == client_id:
+                cur["expires"] = now + self.ttl
+                cur["ip"] = ip
+                return {"owner": True, "locked": False, "holder_ip": ip}
+            return {"owner": False, "locked": True, "holder_ip": cur["ip"]}
+
+    def release(self, user: str, board_id: str, client_id: str) -> dict[str, Any]:
+        now = time.monotonic()
+        key = (user, board_id)
+        with self._lock:
+            cur = self._active(key, now)
+            if cur and cur["client_id"] == client_id:
+                del self._entries[key]
+                return {"owner": False, "locked": False, "holder_ip": ""}
+            if cur:
+                return {"owner": False, "locked": True, "holder_ip": cur["ip"]}
+            return {"owner": False, "locked": False, "holder_ip": ""}
+
+    def is_locked_by_other(self, user: str, board_id: str, client_id: str) -> bool:
+        now = time.monotonic()
+        key = (user, board_id)
+        with self._lock:
+            cur = self._active(key, now)
+            return cur is not None and cur["client_id"] != client_id
+
+    def touch(self, user: str, board_id: str, client_id: str, ip: str) -> None:
+        now = time.monotonic()
+        key = (user, board_id)
+        with self._lock:
+            cur = self._active(key, now)
+            if cur is None or cur["client_id"] == client_id:
+                self._entries[key] = {"client_id": client_id, "ip": ip, "expires": now + self.ttl}
 
 
 def create_app(
@@ -113,6 +185,7 @@ def create_app(
         timeout=settings.upscale_timeout,
     )
     runner = JobRunner(settings, store, gateway, audio=audio, upscale=upscale_svc)
+    board_locks = BoardLocks()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -130,6 +203,7 @@ def create_app(
     app.state.settings, app.state.store, app.state.runner, app.state.gateway, app.state.audio, app.state.upscale = (
         settings, store, runner, gateway, audio, upscale_svc
     )
+    app.state.board_locks = board_locks
 
     def decode_user(x_user: Optional[str] = Header(default=None)) -> str:
         """The X-User header carries the user's uuid; a plain name still works for clients from before ids existed."""
@@ -345,9 +419,11 @@ def create_app(
         return Response(boards_io.export_zip(settings, store, board), media_type="application/zip",
                         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{fname}"})
     @app.put("/api/boards/{board_id}")
-    async def save_board(board_id: str, body: BoardBody, user: str = user_dep):
+    async def save_board(board_id: str, body: BoardBody, request: Request, user: str = user_dep):
         if body.data is None and body.name is None:
             raise HTTPException(400, "没有要保存的内容")
+        if body.client_id and board_locks.is_locked_by_other(user, board_id, body.client_id):
+            raise HTTPException(409, "这块画板正由其他窗口编辑中，请先接管编辑或另存为新画板（你这里的改动没有保存）")
         if body.data is not None:
             try:
                 rev = store.save_board(user, board_id, body.data, body.name, body.base_rev)
@@ -355,10 +431,28 @@ def create_app(
                 raise HTTPException(409, "这块画板已在别处被修改，请刷新页面后再编辑（你这里的改动没有保存）")
             if rev is None:
                 raise HTTPException(404, "画板不存在")
+            if body.client_id:
+                board_locks.touch(user, board_id, body.client_id, request.client.host if request.client else "")
             return {"ok": True, "rev": rev}
         if not store.rename_board(user, board_id, body.name or ""):
             raise HTTPException(404, "画板不存在")
         return {"ok": True}
+
+    @app.post("/api/boards/{board_id}/lock")
+    async def board_lock(board_id: str, body: LockBody, request: Request, user: str = user_dep):
+        rev = store.get_board_rev(user, board_id)
+        if rev is None:
+            raise HTTPException(404, "画板不存在")
+        ip = request.client.host if request.client else ""
+        if body.action == "acquire":
+            state = board_locks.acquire(user, board_id, body.client_id, ip, force=False)
+        elif body.action == "takeover":
+            state = board_locks.acquire(user, board_id, body.client_id, ip, force=True)
+        elif body.action == "heartbeat":
+            state = board_locks.heartbeat(user, board_id, body.client_id, ip)
+        else:
+            state = board_locks.release(user, board_id, body.client_id)
+        return {**state, "rev": rev}
 
     @app.delete("/api/boards/{board_id}")
     async def delete_board(board_id: str, user: str = user_dep):
@@ -371,7 +465,9 @@ def create_app(
     async def upload_asset(request: Request, user: str = user_dep):
         data = await read_body(request, settings.max_upload_bytes, "图片")
         try:
-            return save_image_bytes(settings, store, data)
+            info = save_image_bytes(settings, store, data)
+            store.record_user_asset(user, info["id"])
+            return info
         except AssetError as exc:
             raise HTTPException(400, str(exc))
 
@@ -379,8 +475,26 @@ def create_app(
     async def library(user: str = user_dep):
         return store.library(user)
 
+    def _download_filename(meta: dict[str, Any], asset_id: str, ext: str, name: Optional[str]) -> tuple[str, str]:
+        """Build (utf8_filename, ascii_fallback) as '<snippet>_<YYYYMMDD_HHMMSS>.<ext>'."""
+        ts = time.strftime("%Y%m%d_%H%M%S", time.localtime(float(meta.get("created") or time.time())))
+        ascii_name = f"{ts}_{asset_id[:6]}.{ext}"
+        raw = (name or "").strip()
+        if raw:
+            raw = re.sub(r"\.(wav|flac|mp3|ogg|m4a|png|jpe?g|webp|gif|mp4|webm|mov|svg|json)$", "", raw, flags=re.I)
+            raw = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", raw)
+            raw = " ".join(raw.split()).strip(" ._-，。、；：！？\"'‘’“”")
+            if len(raw) > 32:
+                cut = raw[:32].rstrip(" ._-，。、；：！？\"'‘’“”")
+                if " " in cut and cut.rfind(" ") >= 14:
+                    cut = cut[:cut.rfind(" ")].rstrip(" ._-")
+                raw = cut
+        if raw:
+            return f"{raw}_{ts}.{ext}", ascii_name
+        return ascii_name, ascii_name
+
     @app.get("/api/assets/{asset_id}")
-    async def get_asset(asset_id: str, w: Optional[int] = None, download: bool = False):
+    async def get_asset(asset_id: str, w: Optional[int] = None, download: bool = False, name: Optional[str] = None):
         meta = store.get_asset(asset_id) if re.fullmatch(r"[0-9a-f]{40}", asset_id) else None
         path = asset_path(settings, asset_id) if meta else None
         if not meta or not path or not path.exists():
@@ -394,7 +508,9 @@ def create_app(
                    "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov",
                    "audio/wav": "wav", "audio/flac": "flac", "audio/mpeg": "mp3", "audio/ogg": "ogg", "audio/mp4": "m4a",
                    "image/svg+xml": "svg", "application/json": "json"}.get(meta["mime"], "img")
-            headers["Content-Disposition"] = f'attachment; filename="{asset_id[:12]}.{ext}"'
+            dl_name, ascii_name = _download_filename(meta, asset_id, ext, name)
+            headers["Content-Disposition"] = f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(dl_name)}'
+            headers["Cache-Control"] = "no-store"
             return FileResponse(path, media_type=meta["mime"], headers=headers)
         if w and meta["mime"].startswith("image/") and meta["mime"] != "image/svg+xml":
             thumb = thumbnail_path(settings, asset_id, w)

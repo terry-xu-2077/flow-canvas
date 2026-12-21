@@ -120,6 +120,22 @@ export const BoltIcon = (p: IconProps) => wrap('0 0 16 16', (
   <path d="M9.2 1 3.5 9h3.7l-.9 6 6.2-8.3H8.4L9.2 1Z" />
 ), p)
 
+/** Closed padlock: board is open read-only while another window edits it. */
+export const LockIcon = (p: IconProps) => wrap('0 0 24 24', (
+  <g fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <rect x="5" y="11" width="14" height="10" rx="2.2" />
+    <path d="M8 11V7.5a4 4 0 0 1 8 0V11" />
+  </g>
+), p)
+
+/** Open padlock: edit lock is free and can be claimed. */
+export const UnlockIcon = (p: IconProps) => wrap('0 0 24 24', (
+  <g fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <rect x="5" y="11" width="14" height="10" rx="2.2" />
+    <path d="M8 11V7.5a4 4 0 0 1 7.6-1.7" />
+  </g>
+), p)
+
 /** Sparkle, used on the generate button. */
 export const SparkleIcon = (p: IconProps) => wrap('0 0 1024 1024', (
   <path d="M424.106667 801.28L469.333333 938.666667l65.28-180.053334a213.333333 213.333333 0 0 1 121.6-125.44L853.333333 554.666667l-180.053333-64.426667A199.253333 199.253333 0 0 1 554.666667 377.6L469.333333 170.666667 411.733333 320a337.066667 337.066667 0 0 1-218.453333 202.24L85.333333 554.666667l149.333334 52.906666a305.493333 305.493333 0 0 1 189.44 193.706667zM775.253333 298.666667l12.373334 37.546666 17.493333-49.066666a58.453333 58.453333 0 0 1 33.28-34.133334l53.76-21.333333-49.066667-17.493333a56.746667 56.746667 0 0 1-32.426666-29.866667L787.626667 128l-15.786667 42.666667a92.586667 92.586667 0 0 1-59.733333 55.04l-29.44 7.253333 42.666666 14.08A85.333333 85.333333 0 0 1 775.253333 298.666667z" />

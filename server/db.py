@@ -29,6 +29,10 @@ CREATE INDEX IF NOT EXISTS jobs_user ON jobs (user, created);
 CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, avatar TEXT NOT NULL DEFAULT '', created REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS user_assets (
+    user TEXT NOT NULL, asset TEXT NOT NULL, created REAL NOT NULL, deleted_at REAL,
+    PRIMARY KEY (user, asset)
+);
 """
 
 
@@ -49,6 +53,7 @@ class Store:
         self._migrate_assets_jobs()
         self._migrate_boards()
         self._migrate_paid()
+        self._migrate_user_assets()
 
     # -- helpers
     def _one(self, sql: str, args: tuple = ()) -> Optional[dict]:
@@ -81,6 +86,48 @@ class Store:
         nodes = (data or {}).get("nodes") or []
         return list({n["data"]["assetId"] for n in nodes
                      if n.get("type") == "image" and isinstance(n.get("data"), dict) and n["data"].get("assetId")})
+
+    @staticmethod
+    def _all_board_assets(data: dict) -> set[str]:
+        found: set[str] = set()
+        for n in (data or {}).get("nodes") or []:
+            d = n.get("data") if isinstance(n.get("data"), dict) else {}
+            if n.get("type") == "image" and d.get("assetId"):
+                found.add(d["assetId"])
+            elif n.get("type") == "refset":
+                found.update(s["assetId"] for s in d.get("slots") or [] if s.get("assetId"))
+        return found
+
+    def _migrate_user_assets(self) -> None:
+        """Backfill user_assets from existing boards once so uploaded images remain in the recycle bin after deletion."""
+        with self._lock:
+            has = self._db.execute("SELECT 1 FROM user_assets LIMIT 1").fetchone()
+            if has:
+                return
+            now = time.time()
+            rows = self._db.execute("SELECT user, data FROM boards").fetchall()
+            pairs: list[tuple[str, str, float]] = []
+            for r in rows:
+                try:
+                    data = json.loads(r["data"] or "{}")
+                except ValueError:
+                    continue
+                for aid in self._all_board_assets(data):
+                    pairs.append((r["user"], aid, now))
+            if pairs:
+                self._db.executemany(
+                    "INSERT OR IGNORE INTO user_assets (user, asset, created, deleted_at) VALUES (?, ?, ?, NULL)",
+                    pairs,
+                )
+                self._db.commit()
+
+    def record_user_asset(self, user: str, asset_id: str) -> None:
+        now = time.time()
+        self._run(
+            "INSERT INTO user_assets (user, asset, created, deleted_at) VALUES (?, ?, ?, NULL) "
+            "ON CONFLICT(user, asset) DO UPDATE SET deleted_at=NULL",
+            (user, asset_id, now),
+        )
 
     def _migrate_assets_jobs(self) -> None:
         with self._lock:
@@ -172,30 +219,63 @@ class Store:
         return [r["id"] for r in rows]
 
     def library(self, user: str, limit: int = 300) -> dict[str, list[dict]]:
-        """Every image the user has made or brought in: generated (finished jobs) and uploaded (images on their boards
-        that no job produced), newest first."""
+        """Every image the user has made or brought in: generated (finished jobs) and uploaded (tracked in user_assets
+        or on their boards that no job produced), with recently deleted items bubbled to the top."""
         gen = self._all(
-            "SELECT j.result_asset AS asset, j.prompt AS prompt, j.model AS model, a.w AS w, a.h AS h, MAX(j.finished) AS created "
-            "FROM jobs j JOIN assets a ON a.id=j.result_asset WHERE j.user=? AND j.status='done' AND j.result_asset IS NOT NULL AND a.mime LIKE 'image/%' "
-            "GROUP BY j.result_asset ORDER BY created DESC LIMIT ?", (user, limit))
+            "SELECT j.result_asset AS asset, j.prompt AS prompt, j.model AS model, j.refs AS refs, j.extra AS extra, "
+            "a.w AS w, a.h AS h, MAX(j.finished) AS created, ua.deleted_at AS deleted_at "
+            "FROM jobs j JOIN assets a ON a.id=j.result_asset "
+            "LEFT JOIN user_assets ua ON ua.user=j.user AND ua.asset=j.result_asset "
+            "WHERE j.user=? AND j.status='done' AND j.result_asset IS NOT NULL AND a.mime LIKE 'image/%' "
+            "GROUP BY j.result_asset ORDER BY MAX(COALESCE(ua.deleted_at, 0), MAX(j.finished)) DESC LIMIT ?", (user, limit))
+        ref_ids_all: set[str] = set()
+        for g in gen:
+            try:
+                refs = json.loads(g.pop("refs") or "[]")
+                refs = [r for r in refs if isinstance(r, str) and r] if isinstance(refs, list) else []
+            except ValueError:
+                refs = []
+            try:
+                extra = json.loads(g.pop("extra") or "{}")
+                if not isinstance(extra, dict):
+                    extra = {}
+            except ValueError:
+                extra = {}
+            cloud = extra.get("cloud") if isinstance(extra.get("cloud"), dict) else {}
+            g["refs"] = refs
+            g["ratio"] = str(cloud.get("ratio") or "")
+            g["size"] = str(extra.get("size") or cloud.get("resolution") or "")
+            g["quality"] = str(cloud.get("quality") or "")
+            ref_ids_all.update(refs)
+        ref_dims: dict[str, dict] = {}
+        if ref_ids_all:
+            marks = ",".join("?" * len(ref_ids_all))
+            for r in self._all(f"SELECT id, w, h FROM assets WHERE id IN ({marks})", tuple(ref_ids_all)):
+                ref_dims[r["id"]] = r
+        for g in gen:
+            g["ref_metas"] = [
+                {"assetId": rid, "w": int((ref_dims.get(rid) or {}).get("w") or 1024),
+                 "h": int((ref_dims.get(rid) or {}).get("h") or 1024)}
+                for rid in g["refs"]
+            ]
         made = {g["asset"] for g in self._all("SELECT DISTINCT result_asset AS asset FROM jobs WHERE user=? AND result_asset IS NOT NULL", (user,))}
-        found: set[str] = set()
+        found: set[str] = {r["asset"] for r in self._all("SELECT asset FROM user_assets WHERE user=?", (user,))}
         for r in self._all("SELECT data FROM boards WHERE user=?", (user,)):
             try:
-                nodes = json.loads(r["data"] or "{}").get("nodes") or []
+                found.update(self._all_board_assets(json.loads(r["data"] or "{}")))
             except ValueError:
                 continue
-            for n in nodes:
-                d = n.get("data") if isinstance(n.get("data"), dict) else {}
-                if n.get("type") == "image" and d.get("assetId"):
-                    found.add(d["assetId"])
-                elif n.get("type") == "refset":
-                    found.update(s["assetId"] for s in d.get("slots") or [] if s.get("assetId"))
         ids = list(found - made)
         up: list[dict] = []
         if ids:
             marks = ",".join("?" * len(ids))
-            up = self._all(f"SELECT id AS asset, w, h, created FROM assets WHERE id IN ({marks}) ORDER BY created DESC LIMIT ?", (*ids, limit))
+            up = self._all(
+                f"SELECT a.id AS asset, a.w, a.h, a.created, ua.deleted_at AS deleted_at "
+                f"FROM assets a LEFT JOIN user_assets ua ON ua.user=? AND ua.asset=a.id "
+                f"WHERE a.id IN ({marks}) AND a.mime LIKE 'image/%' "
+                f"ORDER BY MAX(COALESCE(ua.deleted_at, 0), a.created) DESC LIMIT ?",
+                (user, *ids, limit),
+            )
         return {"generated": gen, "uploaded": up}
 
     def create_board(self, user: str, board_id: str, name: str) -> dict:
@@ -211,13 +291,24 @@ class Store:
             row["data"] = json.loads(row["data"] or "{}")
         return row
 
+    def get_board_rev(self, user: str, board_id: str) -> Optional[int]:
+        row = self._one("SELECT rev FROM boards WHERE user=? AND id=?", (user, board_id))
+        return int(row["rev"]) if row else None
+
     def save_board(self, user: str, board_id: str, data: dict, name: Optional[str] = None,
                    base_rev: Optional[int] = None) -> Optional[int]:
         """Store the board; returns its new revision, or None when it does not exist. When `base_rev` is given and the
         board has been saved by someone else since, raises BoardConflict instead of overwriting."""
+        prev_row = self._one("SELECT data FROM boards WHERE user=? AND id=?", (user, board_id))
+        try:
+            old_assets = self._all_board_assets(json.loads((prev_row or {}).get("data") or "{}"))
+        except ValueError:
+            old_assets = set()
+        new_assets = self._all_board_assets(data)
         blob = json.dumps(data, ensure_ascii=False)
         imgs = json.dumps(self._image_ids(data))
-        sets, args = "data=?, imgs=?, updated=?, rev=rev+1", [blob, imgs, time.time()]
+        now = time.time()
+        sets, args = "data=?, imgs=?, updated=?, rev=rev+1", [blob, imgs, now]
         if name is not None:
             sets += ", name=?"
             args.append(name)
@@ -230,6 +321,22 @@ class Store:
             if base_rev is not None and self._one("SELECT 1 AS x FROM boards WHERE user=? AND id=?", (user, board_id)):
                 raise BoardConflict()
             return None
+        removed = old_assets - new_assets
+        if removed or new_assets:
+            with self._lock:
+                if removed:
+                    self._db.executemany(
+                        "INSERT INTO user_assets (user, asset, created, deleted_at) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(user, asset) DO UPDATE SET deleted_at=excluded.deleted_at",
+                        [(user, aid, now, now) for aid in removed],
+                    )
+                if new_assets:
+                    self._db.executemany(
+                        "INSERT INTO user_assets (user, asset, created, deleted_at) VALUES (?, ?, ?, NULL) "
+                        "ON CONFLICT(user, asset) DO UPDATE SET deleted_at=NULL",
+                        [(user, aid, now) for aid in new_assets],
+                    )
+                self._db.commit()
         row = self._one("SELECT rev FROM boards WHERE user=? AND id=?", (user, board_id))
         return int(row["rev"]) if row else None
 

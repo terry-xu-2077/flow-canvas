@@ -90,3 +90,81 @@ def test_oversized_upload_is_refused(tmp_path):
         client.headers["X-User"] = paid_user(app, client, "小明")
         res = client.post("/api/assets", content=b"x" * 5000)
         assert res.status_code == 400 and "太大" in res.json()["error"]
+
+
+def test_board_lock_first_writer_second_readonly_and_takeover(tmp_path):
+    app, _ = make_app(tmp_path)
+    with TestClient(app) as client:
+        client.headers["X-User"] = paid_user(app, client, "小明")
+        bid = client.post("/api/boards", json={"name": "b"}).json()["id"]
+        # first tab acquires write lock
+        r1 = client.post(f"/api/boards/{bid}/lock", json={"client_id": "tab-1", "action": "acquire"}).json()
+        assert r1["owner"] is True and r1["locked"] is False and r1["rev"] == 0
+        # second tab gets read-only (locked=True)
+        r2 = client.post(f"/api/boards/{bid}/lock", json={"client_id": "tab-2", "action": "acquire"}).json()
+        assert r2["owner"] is False and r2["locked"] is True
+        # second tab cannot save while first tab holds the lock
+        blocked = client.put(f"/api/boards/{bid}", json={"data": {"nodes": []}, "base_rev": 0, "client_id": "tab-2"})
+        assert blocked.status_code == 409
+        # first tab can save
+        ok = client.put(f"/api/boards/{bid}", json={"data": {"nodes": [{"id": "n1"}]}, "base_rev": 0, "client_id": "tab-1"})
+        assert ok.status_code == 200 and ok.json()["rev"] == 1
+        # second tab sees new rev on heartbeat
+        hb2 = client.post(f"/api/boards/{bid}/lock", json={"client_id": "tab-2", "action": "heartbeat"}).json()
+        assert hb2["owner"] is False and hb2["locked"] is True and hb2["rev"] == 1
+        # second tab takes over
+        tk = client.post(f"/api/boards/{bid}/lock", json={"client_id": "tab-2", "action": "takeover"}).json()
+        assert tk["owner"] is True and tk["locked"] is False
+        # first tab heartbeat now reports lost ownership
+        hb1 = client.post(f"/api/boards/{bid}/lock", json={"client_id": "tab-1", "action": "heartbeat"}).json()
+        assert hb1["owner"] is False and hb1["locked"] is True
+        # second tab releases, lock becomes free
+        rel = client.post(f"/api/boards/{bid}/lock", json={"client_id": "tab-2", "action": "release"}).json()
+        assert rel["owner"] is False and rel["locked"] is False
+
+
+def test_library_returns_generation_params_and_refs(tmp_path):
+    app, _ = make_app(tmp_path)
+    with TestClient(app) as client:
+        client.headers["X-User"] = paid_user(app, client, "小明")
+        ref_id = client.post("/api/assets", content=png(size=(64, 48))).json()["id"]
+        job_id = client.post("/api/jobs", json={
+            "model": "flow:Nano Banana 2.1",
+            "prompt": "a cat on a desk <Picture 1>",
+            "ratio": "16:9",
+            "size": "2K",
+            "refs": [ref_id],
+        }).json()["jobs"][0]
+        job = wait_job(client, job_id)
+        assert job["status"] == "done" and job["result_asset"]
+        lib = client.get("/api/library").json()
+        gen = [g for g in lib["generated"] if g["asset"] == job["result_asset"]]
+        assert len(gen) == 1
+        item = gen[0]
+        assert item["prompt"] == "a cat on a desk <Picture 1>"
+        assert item["ratio"] == "16:9"
+        assert item["size"] == "2K"
+        assert item["refs"] == [ref_id]
+        assert item["ref_metas"] == [{"assetId": ref_id, "w": 64, "h": 48}]
+
+
+def test_deleted_board_image_stays_in_library_and_bubbles_to_top(tmp_path):
+    app, _ = make_app(tmp_path)
+    with TestClient(app) as client:
+        client.headers["X-User"] = paid_user(app, client, "小明")
+        a1 = client.post("/api/assets", content=png(color=(10, 20, 30), size=(32, 32))).json()["id"]
+        a2 = client.post("/api/assets", content=png(color=(40, 50, 60), size=(32, 32))).json()["id"]
+        bid = client.post("/api/boards", json={"name": "b"}).json()["id"]
+        # place both uploaded images on the board
+        client.put(f"/api/boards/{bid}", json={"data": {"nodes": [
+            {"id": "n1", "type": "image", "data": {"assetId": a1}},
+            {"id": "n2", "type": "image", "data": {"assetId": a2}},
+        ]}})
+        # delete the older one (a1) from the board
+        client.put(f"/api/boards/{bid}", json={"data": {"nodes": [
+            {"id": "n2", "type": "image", "data": {"assetId": a2}},
+        ]}})
+        up = client.get("/api/library").json()["uploaded"]
+        assert len(up) == 2
+        assert up[0]["asset"] == a1 and up[0]["deleted_at"] is not None
+        assert up[1]["asset"] == a2 and up[1]["deleted_at"] is None

@@ -435,7 +435,7 @@ export const ImageNode = memo(function ImageNode({ id, data, selected }: NodePro
               : <span>{data.label}</span>}
           </div>
           <div className="flow-result-files nodrag nowheel" aria-label="下载结果文件">
-            {data.resultFiles.map((file, i) => <a key={`${file.id}-${i}`} href={downloadUrl(file.id)}>{file.label}</a>)}
+            {data.resultFiles.map((file, i) => <a key={`${file.id}-${i}`} href={downloadUrl(file.id, file.label || data.prompt)}>{file.label}</a>)}
           </div>
           {data.assetId && <Handle type="source" position={Position.Right} />}
         </div>
@@ -761,7 +761,7 @@ export const VideoNode = memo(function VideoNode({ id, data, selected }: NodePro
       <div className="img-meta">
         <VideoIcon className="ico-image" /> 视频
         <button className="dl nodrag" onClick={() => canvas.recreateFrom(id)} title="在附近新建一张相同参数的视频生成卡片，并附带原参考图">生成同款</button>
-        <a className="dl nodrag" href={downloadUrl(data.assetId)} title="下载视频">下载</a>
+        <a className="dl nodrag" href={downloadUrl(data.assetId, data.prompt || data.label)} title="下载视频">下载</a>
       </div>
       {data.label && <div className="img-label top" title={`由 ${data.label} 生成`}>{data.label}</div>}
       <Handle type="source" position={Position.Right} />

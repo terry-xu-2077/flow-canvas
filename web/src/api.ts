@@ -154,7 +154,14 @@ const json = (method: string, body: unknown): RequestInit => ({
   method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
 })
 
-export interface LibraryItem { asset: string; w: number; h: number; created: number; prompt?: string; model?: string }
+export interface LibraryItem {
+  asset: string; w: number; h: number; created: number; deleted_at?: number | null; prompt?: string; model?: string
+  refs?: string[]; ref_metas?: { assetId: string; w: number; h: number }[]; ratio?: string; size?: string; quality?: string
+}
+
+export interface BoardLockState {
+  owner: boolean; locked: boolean; holder_ip: string; rev: number
+}
 
 export const api = {
   library: () => call<{ generated: LibraryItem[]; uploaded: LibraryItem[] }>('/api/library'),
@@ -167,8 +174,8 @@ export const api = {
   boards: () => call<{ boards: BoardMeta[] }>('/api/boards').then(r => r.boards),
   createBoard: (name: string) => call<BoardMeta>('/api/boards', json('POST', { name })),
   getBoard: (id: string) => call<{ id: string; name: string; data: any; rev?: number }>(`/api/boards/${id}`),
-  saveBoard: (id: string, data: unknown, baseRev?: number, keepalive = false) => {
-    const body = JSON.stringify({ data, base_rev: baseRev })
+  saveBoard: (id: string, data: unknown, baseRev?: number, keepalive = false, clientId?: string) => {
+    const body = JSON.stringify({ data, base_rev: baseRev, ...(clientId ? { client_id: clientId } : {}) })
     return call<{ ok: boolean; rev?: number }>(`/api/boards/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -176,6 +183,13 @@ export const api = {
       keepalive: keepalive && body.length < 60000,
     })
   },
+  boardLock: (id: string, clientId: string, action: 'acquire' | 'heartbeat' | 'takeover' | 'release', keepalive = false) =>
+    call<BoardLockState>(`/api/boards/${id}/lock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_id: clientId, action }),
+      keepalive,
+    }),
   renameBoard: (id: string, name: string) => call<{ ok: boolean }>(`/api/boards/${id}`, json('PUT', { name })),
   /** Download every image of a board as a zip (fetched with the user header, then saved through a temporary link). */
   downloadBoardZip: async (id: string, name: string) => {
@@ -225,4 +239,7 @@ export const api = {
 }
 
 export const assetUrl = (id: string, w?: number) => `/api/assets/${id}${w ? `?w=${w}` : ''}`
-export const downloadUrl = (id: string) => `/api/assets/${id}?download=1`
+export const downloadUrl = (id: string, name?: string) => {
+  const q = name?.trim()
+  return q ? `/api/assets/${id}?download=1&name=${encodeURIComponent(q.slice(0, 80))}` : `/api/assets/${id}?download=1`
+}

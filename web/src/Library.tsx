@@ -38,10 +38,11 @@ export function Library({ onClose, onPlace, onPreview }: {
             {items.map(it => (
               <div key={it.asset} className="lib-item" title={it.prompt} onClick={() => onPreview(it.asset)}>
                 <img src={assetUrl(it.asset, 320)} alt="" loading="lazy" draggable={false} />
+                {it.deleted_at ? <span className="lib-del-tag">已删除</span> : null}
                 <span className="lib-size">{it.w}×{it.h}</span>
                 <div className="lib-actions" onClick={e => e.stopPropagation()}>
                   <button className="primary" onClick={() => onPlace(it)}>放到画布</button>
-                  <a className="btn" href={downloadUrl(it.asset)}>下载</a>
+                  <a className="btn" href={downloadUrl(it.asset, it.prompt)}>下载</a>
                 </div>
               </div>
             ))}

@@ -829,7 +829,7 @@ function AudioResultCard({ data, selected, durStr, edited, handoff }: {
           <button
             className={`ac-info-btn nodrag nopan${infoOpen ? ' on' : ''}`} type="button" title="查看模型、种子与生成参数"
             onClick={e => { e.stopPropagation(); setInfoOpen(o => !o) }}
-          >!</button>
+          >i</button>
         </span>
       </div>
 
