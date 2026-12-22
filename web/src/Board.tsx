@@ -152,6 +152,7 @@ function BoardInner({ boardId, onBack, lockMode, holderIp, serverRev, dirtyCheck
   const readOnly = lockMode !== 'writer'
   const readOnlyRef = useRef(readOnly)
   readOnlyRef.current = readOnly
+  useEffect(() => { if (readOnly) setLibOpen(false) }, [readOnly])
   const dragging = useRef(false)   // no autosave (serialising the whole board) while a node is being dragged
   const saveChain = useRef<Promise<void>>(Promise.resolve())
   const fileInput = useRef<HTMLInputElement>(null)
@@ -774,24 +775,76 @@ function BoardInner({ boardId, onBack, lockMode, holderIp, serverRev, dirtyCheck
     if (mountedRef.current && errs.length) showToast(`上传失败（${errs.length} 张）：${errs[0]}`, true)
   }, [rf, setNodes, showToast])
 
-  // an image that already exists on the server (recycle bin) goes onto the canvas without uploading,
-  // carrying back its generation parameters so "生成同款" / parameter inspection still work.
+  // an asset that already exists on the server (recycle bin) goes onto the canvas without uploading,
+  // carrying back its generation parameters so "生成同款" still works for image, audio, and video.
   const placeAsset = useCallback((item: LibraryItem) => {
     if (readOnlyRef.current) { showToast('当前为只读模式，请先解锁或接管编辑', true); return }
+    const kind = item.kind || (item.mime?.startsWith('audio/') ? 'audio' : item.mime?.startsWith('video/') ? 'video' : 'image')
     const base = rf.screenToFlowPosition({ x: window.innerWidth / 2 - 140, y: window.innerHeight / 2 - 100 })
-    const spot = findFree(nodesRef.current, base.x, base.y, IMAGE_WIDTH, imgHeight(item.w, item.h) + 40)
-    const genSpec: ImageGenSpec | undefined = (item.model || item.prompt) ? {
-      kind: 'image',
-      model: item.model || '',
-      prompt: item.prompt || '',
-      ratio: item.ratio || '16:9',
-      size: item.size || '2K',
-      ...(item.quality ? { quality: item.quality } : {}),
-      refs: item.refs || [],
-      ...(item.ref_metas?.length ? { refMetas: item.ref_metas } : {}),
-    } : undefined
-    const node = newImageNode(item.asset, item.w, item.h, spot.x, spot.y, item.prompt)
-    if (genSpec) node.data = { ...node.data, genSpec }
+    let node: CanvasNode
+    if (kind === 'audio') {
+      const spot = findFree(nodesRef.current, base.x, base.y, AUDIO_WIDTH, AUDIO_HEIGHT + 30)
+      const audioModel = item.model ? item.model.replace(/^audio:/, '') : ''
+      const genSpec: AudioGenSpec | undefined = audioModel ? {
+        kind: 'audio',
+        model: audioModel,
+        text: item.prompt || '',
+        voiceDesc: item.voice_desc || '',
+        seed: typeof item.seed === 'number' ? item.seed : -1,
+        usedSeed: item.used_seed,
+        streamPreview: false,
+        options: item.audio_options || {},
+      } : undefined
+      node = {
+        id: uid('aud_'), type: 'audio', position: spot, width: AUDIO_WIDTH, height: AUDIO_HEIGHT,
+        data: {
+          assetId: item.asset,
+          text: item.prompt || undefined,
+          label: item.label || undefined,
+          duration: item.duration,
+          sampleRate: item.sample_rate,
+          channels: item.channels,
+          ...(genSpec ? { genSpec } : {}),
+        },
+      }
+    } else if (kind === 'video') {
+      const w = item.w || 1280
+      const h = item.h || 720
+      const vh = Math.round((VIDEO_WIDTH * h) / w)
+      const spot = findFree(nodesRef.current, base.x, base.y, VIDEO_WIDTH, vh + 40)
+      const vModel = item.model ? item.model.replace(/^cloud:/, '') : ''
+      const genSpec: VideoGenSpec | undefined = vModel ? {
+        kind: 'video',
+        model: vModel,
+        prompt: item.prompt || '',
+        ratio: item.ratio || '16:9',
+        resolution: item.resolution || '',
+        duration: typeof item.duration === 'number' ? item.duration : 0,
+        sound: item.sound ?? true,
+        mode: 'auto',
+        refs: item.refs || [],
+        ...(item.ref_metas?.length ? { refMetas: item.ref_metas } : {}),
+      } : undefined
+      node = {
+        id: uid('v'), type: 'video', position: spot, width: VIDEO_WIDTH, height: vh,
+        data: { assetId: item.asset, w, h, prompt: item.prompt, ...(genSpec ? { genSpec } : {}) },
+      }
+    } else {
+      const spot = findFree(nodesRef.current, base.x, base.y, IMAGE_WIDTH, imgHeight(item.w, item.h) + 40)
+      const genSpec: ImageGenSpec | undefined = (item.model || item.prompt) ? {
+        kind: 'image',
+        model: item.model || '',
+        prompt: item.prompt || '',
+        ratio: item.ratio || '16:9',
+        size: item.size || '2K',
+        ...(item.quality ? { quality: item.quality } : {}),
+        refs: item.refs || [],
+        ...(item.ref_metas?.length ? { refMetas: item.ref_metas } : {}),
+      } : undefined
+      const imgNode = newImageNode(item.asset, item.w, item.h, spot.x, spot.y, item.prompt)
+      if (genSpec) imgNode.data = { ...imgNode.data, genSpec }
+      node = imgNode
+    }
     setNodes(ns => [...ns.map(n => (n.selected ? { ...n, selected: false } : n)), { ...node, selected: true } as CanvasNode])
     setLibOpen(false)
     requestAnimationFrame(() => {
@@ -1210,9 +1263,21 @@ function BoardInner({ boardId, onBack, lockMode, holderIp, serverRev, dirtyCheck
     const model = node.data.model || FALLBACK_AUDIO_MODELS[0].key
     const seed = typeof node.data.seed === 'number' ? node.data.seed : -1
     const streamPreview = Boolean(node.data.streamPreview)
-    const count = Math.max(1, Math.min(4, node.data.count || 1))
+    const count = 1
     const modelDef = FALLBACK_AUDIO_MODELS.find(m => m.key === model)
     const options = { ...(modelDef?.defaults ?? {}), ...(node.data.modelOptions?.[model] ?? {}) }
+    // One-click regenerate: if this card already has an active generation/preview, cancel it and remove its
+    // pending placeholder immediately (which stops live preview audio right away) before starting the new draw.
+    const activeIds = node.data.jobs.filter(j => !FINAL.has(j.status)).map(j => j.id)
+    const dropNodes = new Set(activeIds.map(id => `aud_${id}`))
+    if (activeIds.length) {
+      const dropEdges = new Set(activeIds.map(id => `out_${id}`))
+      setNodes(ns => ns
+        .filter(n => !dropNodes.has(n.id))
+        .map(n => (n.id === genId ? ({ ...n, data: { ...n.data, jobs: (n as AGenNodeType).data.jobs.filter(j => !activeIds.includes(j.id)) } } as CanvasNode) : n)))
+      setEdges(es => es.filter(e => !dropEdges.has(e.id) && !dropNodes.has(e.target)))
+      await Promise.allSettled(activeIds.map(id => api.cancelJob(id)))
+    }
     try {
       const ids = await api.createAudioJobs({
         board: boardId,
@@ -1234,9 +1299,10 @@ function BoardInner({ boardId, onBack, lockMode, holderIp, serverRev, dirtyCheck
         streamPreview,
         options,
       }
+      const existing = nodesRef.current.filter(n => !dropNodes.has(n.id))
       const placeholders: AudioNodeType[] = []
       ids.forEach(jobId => {
-        const spot = findFree([...nodesRef.current, ...placeholders], node.position.x + (node.width ?? AGEN_WIDTH) + 110, node.position.y, AUDIO_WIDTH, AUDIO_HEIGHT + 30)
+        const spot = findFree([...existing, ...placeholders], node.position.x + (node.width ?? AGEN_WIDTH) + 110, node.position.y, AUDIO_WIDTH, AUDIO_HEIGHT + 30)
         placeholders.push({
           id: `aud_${jobId}`,
           type: 'audio',
@@ -2363,10 +2429,10 @@ function BoardInner({ boardId, onBack, lockMode, holderIp, serverRev, dirtyCheck
         </ReactFlow>
         {loaded && nodes.length === 0 && (
           <div className="empty">
-            点「＋ 图片生成」写提示词开始生成<br />也可以把图片拖进来、或 Ctrl+V 粘贴，再从图片右侧圆点连线到卡片作为参考图
+            {readOnly ? '当前画板暂无内容（访客只读模式）' : <>点「＋ 图片生成」写提示词开始生成<br />也可以把图片拖进来、或 Ctrl+V 粘贴，再从图片右侧圆点连线到卡片作为参考图</>}
           </div>
         )}
-        {libOpen && <Library onClose={closeLib} onPlace={placeAsset} onPreview={setPreviewId} />}
+        {!readOnly && libOpen && <Library onClose={closeLib} onPlace={placeAsset} onPreview={setPreviewId} />}
         {!readOnly && selBar && (
           <div className="selbar selbar-float" style={{ left: selBar.left, top: selBar.top }}>
             已选 {selectedImages.length} 张图

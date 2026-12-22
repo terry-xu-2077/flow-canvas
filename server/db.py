@@ -92,7 +92,7 @@ class Store:
         found: set[str] = set()
         for n in (data or {}).get("nodes") or []:
             d = n.get("data") if isinstance(n.get("data"), dict) else {}
-            if n.get("type") == "image" and d.get("assetId"):
+            if n.get("type") in ("image", "video", "audio") and d.get("assetId"):
                 found.add(d["assetId"])
             elif n.get("type") == "refset":
                 found.update(s["assetId"] for s in d.get("slots") or [] if s.get("assetId"))
@@ -219,17 +219,21 @@ class Store:
         return [r["id"] for r in rows]
 
     def library(self, user: str, limit: int = 300) -> dict[str, list[dict]]:
-        """Every image the user has made or brought in: generated (finished jobs) and uploaded (tracked in user_assets
-        or on their boards that no job produced), with recently deleted items bubbled to the top."""
+        """Every image/audio/video the user has made or brought in: generated (finished jobs) and uploaded
+        (tracked in user_assets or on their boards that no job produced), with recently deleted items bubbled to the top."""
         gen = self._all(
             "SELECT j.result_asset AS asset, j.prompt AS prompt, j.model AS model, j.refs AS refs, j.extra AS extra, "
-            "a.w AS w, a.h AS h, MAX(j.finished) AS created, ua.deleted_at AS deleted_at "
+            "a.mime AS mime, a.w AS w, a.h AS h, MAX(j.finished) AS created, ua.deleted_at AS deleted_at "
             "FROM jobs j JOIN assets a ON a.id=j.result_asset "
             "LEFT JOIN user_assets ua ON ua.user=j.user AND ua.asset=j.result_asset "
-            "WHERE j.user=? AND j.status='done' AND j.result_asset IS NOT NULL AND a.mime LIKE 'image/%' "
+            "WHERE j.user=? AND j.status='done' AND j.result_asset IS NOT NULL "
+            "AND (a.mime LIKE 'image/%' OR a.mime LIKE 'audio/%' OR a.mime LIKE 'video/%') "
             "GROUP BY j.result_asset ORDER BY MAX(COALESCE(ua.deleted_at, 0), MAX(j.finished)) DESC LIMIT ?", (user, limit))
         ref_ids_all: set[str] = set()
         for g in gen:
+            mime = str(g.get("mime") or "")
+            kind = "audio" if mime.startswith("audio/") else "video" if mime.startswith("video/") else "image"
+            g["kind"] = kind
             try:
                 refs = json.loads(g.pop("refs") or "[]")
                 refs = [r for r in refs if isinstance(r, str) and r] if isinstance(refs, list) else []
@@ -242,10 +246,33 @@ class Store:
             except ValueError:
                 extra = {}
             cloud = extra.get("cloud") if isinstance(extra.get("cloud"), dict) else {}
+            aud = extra.get("audio") if isinstance(extra.get("audio"), dict) else {}
+            aud_meta = extra.get("audio_meta") if isinstance(extra.get("audio_meta"), dict) else {}
             g["refs"] = refs
-            g["ratio"] = str(cloud.get("ratio") or "")
-            g["size"] = str(extra.get("size") or cloud.get("resolution") or "")
-            g["quality"] = str(cloud.get("quality") or "")
+            if kind == "audio":
+                g["label"] = str(aud.get("model_name") or aud_meta.get("model_name") or "")
+                g["voice_desc"] = str(aud.get("voice_desc") or "")
+                g["seed"] = int(aud.get("seed")) if aud.get("seed") is not None else -1
+                if aud_meta.get("used_seed") is not None:
+                    g["used_seed"] = int(aud_meta["used_seed"])
+                if aud_meta.get("duration") is not None:
+                    g["duration"] = float(aud_meta["duration"])
+                if aud_meta.get("sample_rate") is not None:
+                    g["sample_rate"] = int(aud_meta["sample_rate"])
+                if aud_meta.get("channels") is not None:
+                    g["channels"] = int(aud_meta["channels"])
+                if isinstance(aud.get("options"), dict):
+                    g["audio_options"] = aud["options"]
+            elif kind == "video":
+                g["ratio"] = str(cloud.get("ratio") or "")
+                g["resolution"] = str(cloud.get("resolution") or "")
+                if cloud.get("duration") is not None:
+                    g["duration"] = float(cloud["duration"])
+                g["sound"] = bool(cloud.get("sound", True))
+            else:
+                g["ratio"] = str(cloud.get("ratio") or "")
+                g["size"] = str(extra.get("size") or cloud.get("resolution") or "")
+                g["quality"] = str(cloud.get("quality") or "")
             ref_ids_all.update(refs)
         ref_dims: dict[str, dict] = {}
         if ref_ids_all:
@@ -259,24 +286,70 @@ class Store:
                 for rid in g["refs"]
             ]
         made = {g["asset"] for g in self._all("SELECT DISTINCT result_asset AS asset FROM jobs WHERE user=? AND result_asset IS NOT NULL", (user,))}
-        found: set[str] = {r["asset"] for r in self._all("SELECT asset FROM user_assets WHERE user=?", (user,))}
+        on_boards: set[str] = set()
         for r in self._all("SELECT data FROM boards WHERE user=?", (user,)):
             try:
-                found.update(self._all_board_assets(json.loads(r["data"] or "{}")))
+                on_boards.update(self._all_board_assets(json.loads(r["data"] or "{}")))
             except ValueError:
                 continue
+        for g in gen:
+            g["in_use"] = g["asset"] in on_boards
+        found: set[str] = {r["asset"] for r in self._all("SELECT asset FROM user_assets WHERE user=?", (user,))}
+        found.update(on_boards)
         ids = list(found - made)
         up: list[dict] = []
         if ids:
             marks = ",".join("?" * len(ids))
             up = self._all(
-                f"SELECT a.id AS asset, a.w, a.h, a.created, ua.deleted_at AS deleted_at "
+                f"SELECT a.id AS asset, a.mime AS mime, a.w, a.h, a.created, ua.deleted_at AS deleted_at "
                 f"FROM assets a LEFT JOIN user_assets ua ON ua.user=? AND ua.asset=a.id "
-                f"WHERE a.id IN ({marks}) AND a.mime LIKE 'image/%' "
+                f"WHERE a.id IN ({marks}) AND (a.mime LIKE 'image/%' OR a.mime LIKE 'audio/%' OR a.mime LIKE 'video/%') "
                 f"ORDER BY MAX(COALESCE(ua.deleted_at, 0), a.created) DESC LIMIT ?",
                 (user, *ids, limit),
             )
+            for item in up:
+                mime = str(item.get("mime") or "")
+                item["kind"] = "audio" if mime.startswith("audio/") else "video" if mime.startswith("video/") else "image"
+                item["in_use"] = item["asset"] in on_boards
         return {"generated": gen, "uploaded": up}
+
+    def delete_library_items(self, user: str, asset_ids: list[str]) -> tuple[list[str], list[str], list[str]]:
+        """Remove `asset_ids` from `user`'s recycle bin unless still referenced on any board, avatar, or active job.
+        Returns `(removed_for_user, skipped_in_use, unreferenced_globally)`."""
+        import re
+        id_re = re.compile(r"[0-9a-f]{40}")
+        clean_ids = list(dict.fromkeys(a for a in asset_ids if id_re.fullmatch(a or "")))
+        if not clean_ids:
+            return [], [], []
+        with self._lock:
+            # 1. Anything currently referenced by any board, any avatar, or any queued/running job cannot be deleted.
+            in_use: set[str] = set()
+            for (data,) in self._db.execute("SELECT data FROM boards"):
+                in_use.update(id_re.findall(data or ""))
+            for (avatar,) in self._db.execute("SELECT avatar FROM users"):
+                in_use.update(id_re.findall(avatar or ""))
+            for refs_json, result in self._db.execute("SELECT refs, result_asset FROM jobs WHERE status IN ('queued','running')"):
+                in_use.update(id_re.findall(refs_json or ""))
+                if result:
+                    in_use.add(result)
+            skipped = [a for a in clean_ids if a in in_use]
+            removable = [a for a in clean_ids if a not in in_use]
+            if not removable:
+                return [], skipped, []
+            # 2. Detach from this user's recycle bin (user_assets + finished jobs result_asset).
+            self._db.executemany("DELETE FROM user_assets WHERE user=? AND asset=?", [(user, a) for a in removable])
+            self._db.executemany(
+                "UPDATE jobs SET result_asset=NULL WHERE user=? AND result_asset=? AND status='done'",
+                [(user, a) for a in removable],
+            )
+            self._db.commit()
+            # 3. Check which of the removed assets have no remaining references from other users so files can be unlinked.
+            marks = ",".join("?" * len(removable))
+            still_ref: set[str] = set()
+            still_ref.update(r[0] for r in self._db.execute(f"SELECT DISTINCT asset FROM user_assets WHERE asset IN ({marks})", removable))
+            still_ref.update(r[0] for r in self._db.execute(f"SELECT DISTINCT result_asset FROM jobs WHERE result_asset IN ({marks})", removable))
+            unref = [a for a in removable if a not in still_ref]
+            return removable, skipped, unref
 
     def create_board(self, user: str, board_id: str, name: str) -> dict:
         now = time.time()

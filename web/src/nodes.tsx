@@ -4,7 +4,7 @@ import { Handle, NodeResizer, Position, useReactFlow, useStore, type NodeProps }
 import { qualityOptions, pickQuality, QUALITY_ZH } from './quality'
 import { api, assetUrl, downloadUrl, type FreeInfo, type ModelInfo, type VideoModel, type VideoModelInfo, type VideoQuote } from './api'
 import { useCanvas } from './CanvasContext'
-import { BananaIcon, BoltIcon, ExpandIcon, ImageIcon, RetryIcon, RosetteIcon, SparkleIcon, VideoIcon, WhiteboardIcon } from './icons'
+import { BananaIcon, BoltIcon, ChevronIcon, ExpandIcon, ImageIcon, RetryIcon, RosetteIcon, SparkleIcon, VideoIcon, WhiteboardIcon } from './icons'
 import PromptEditor, { type RefInfo } from './PromptEditor'
 import { RefsetNode } from './RefsetNode'
 import { FlowLayerResult } from './board/FlowLayerResult'
@@ -190,7 +190,7 @@ function ModelMenu({ models, value, active, onPick, onOpen }: {
               onClick={() => { if (!open) onOpen(); setOpen(o => !o) }}>
         <ModelIcon model={value} />
         <span className="model-name">{value?.name ?? '…'}</span>
-        <span className="caret">{open ? '▴' : '▾'}</span>
+        <span className={`caret${open ? ' up' : ''}`}><ChevronIcon size={13} /></span>
       </button>
       {open && (
         <div className="model-menu nowheel nopan nodrag" role="listbox">
@@ -315,7 +315,7 @@ export const GenNode = memo(function GenNode({ id, data, selected }: NodeProps<G
       />}
       <div className="foot nodrag">
         <button className={`summary${open ? " open" : ""}`} onClick={() => setOpen(o => !o)} title="图像设置">
-          {data.ratio}{size ? ` · ${size}` : ''}{quality ? ` · ${QUALITY_ZH[quality] ?? quality}` : ''}{!tool ? ` · ${data.count} 张` : ''} <span className="caret">▾</span>
+          {data.ratio}{size ? ` · ${size}` : ''}{quality ? ` · ${QUALITY_ZH[quality] ?? quality}` : ''}{!tool ? ` · ${data.count} 张` : ''} <span className={`caret${open ? ' up' : ''}`}><ChevronIcon size={13} /></span>
         </button>
         <ModelMenu models={canvas.models} value={model} active={!!selected} onPick={pickModel} onOpen={() => setOpen(false)} />
         <button className="primary has-cost" disabled={!canRun || canvas.submitting.has(id)} onClick={() => canvas.generate(id)}>
@@ -635,7 +635,7 @@ export const VideoGenNode = memo(function VideoGenNode({ id, data, selected }: N
       />
       <div className="foot nodrag">
         <button className={`summary${open ? ' open' : ''}`} onClick={() => setOpen(o => !o)} title="视频设置">
-          {summary || '设置'} <span className="caret">▾</span>
+          {summary || '设置'} <span className={`caret${open ? ' up' : ''}`}><ChevronIcon size={13} /></span>
         </button>
         <ModelMenu models={models} value={model} active={!!selected} onPick={key => patch({ model: key })} onOpen={() => { setOpen(false); refresh(true) }} />
         <button className="primary has-cost" disabled={!canRun || canvas.submitting.has(id)} onClick={() => canvas.generateVideo(id)}>

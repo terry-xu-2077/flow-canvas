@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib
 import logging
 import logging.handlers
 import queue
 import re
 import sqlite3
+import sys
 import threading
 import time
 import tkinter as tk
@@ -36,6 +38,26 @@ NOISE = re.compile(r'"(GET|PUT|HEAD) /api/(usage|jobs|boards|assets|me|models|au
 
 
 SOURCE_TILES = (("flow", "Flow"), ("chatgpt", "ChatGPT"), ("xyq", "小云雀"), ("libtv", "LibTV"), ("lovart", "Lovart"))
+
+
+def _reload_backend() -> None:
+    """Reload backend modules in dependency order so clicking '重启服务' picks up Python code changes."""
+    global create_app, cleanup, load_settings
+    order = (
+        "server.config", "server.errors", "server.rules", "server.db", "server.assets",
+        "server.cleanup", "server.gateway", "server.audio_client", "server.upscale_client",
+        "server.comfy_workflows", "server.comfy", "server.boards_io", "server.jobs", "server.app",
+    )
+    for mod_name in order:
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            importlib.reload(mod)
+    if "server.app" in sys.modules:
+        create_app = sys.modules["server.app"].create_app
+    if "server.cleanup" in sys.modules:
+        cleanup = sys.modules["server.cleanup"]
+    if "server.config" in sys.modules:
+        load_settings = sys.modules["server.config"].load_settings
 
 
 class ServerThread:
@@ -656,6 +678,10 @@ class Console:
 
         def work() -> None:
             self.server.stop()
+            try:
+                _reload_backend()
+            except Exception as exc:
+                logging.getLogger("uvicorn.error").error("重新加载后端模块失败：%s", exc)
             self.settings = load_settings()
             self.server = ServerThread(self.settings)
             self.server.start()

@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import boards_io
+from . import boards_io, cleanup
 from .assets import AUDIO_MIME, AssetError, asset_path, save_audio_bytes, save_image_bytes, thumbnail_path
 from .audio_client import AudioServiceClient
 from .comfy import ComfyError
@@ -99,6 +99,10 @@ class BoardBody(BaseModel):
     conflict_copy: bool = False      # allows a tab that lost the edit lock to save its unsaved edits into a brand-new copy board
 
 
+class LibraryDeleteBody(BaseModel):
+    assets: list[str] = Field(default_factory=list, max_length=500)
+
+
 class LockBody(BaseModel):
     client_id: str = Field(min_length=1, max_length=120)
     action: Literal["acquire", "heartbeat", "takeover", "release"] = "acquire"
@@ -108,7 +112,7 @@ class LockBody(BaseModel):
 class UserLocks:
     """In-memory per-user write lease: first tab to select a user gets write access to all their boards;
     later tabs selecting that user enter guest read-only mode until the owner leaves or they take over."""
-    def __init__(self, ttl: float = 45.0):
+    def __init__(self, ttl: float = 120.0):
         self.ttl = ttl
         self._lock = threading.Lock()
         self._entries: dict[str, dict[str, Any]] = {}
@@ -498,6 +502,15 @@ def create_app(
     async def library(user: str = user_dep):
         return store.library(user)
 
+    @app.post("/api/library/delete")
+    async def delete_library_items(body: LibraryDeleteBody, request: Request, user: str = user_dep):
+        require_write(user, request)
+        removed, skipped, unref = store.delete_library_items(user, body.assets)
+        freed_bytes = 0
+        if unref:
+            _, freed_bytes = cleanup.delete(settings, unref)
+        return {"deleted": len(removed), "skipped": len(skipped), "skipped_ids": skipped, "freed_bytes": freed_bytes}
+
     def _download_filename(meta: dict[str, Any], asset_id: str, ext: str, name: Optional[str]) -> tuple[str, str]:
         """Build (utf8_filename, ascii_fallback) as '<snippet>_<YYYYMMDD_HHMMSS>.<ext>'."""
         ts = time.strftime("%Y%m%d_%H%M%S", time.localtime(float(meta.get("created") or time.time())))
@@ -870,6 +883,7 @@ def create_app(
         if ext not in AUDIO_MIME:
             raise HTTPException(400, f"不支持的音频格式：{ext or '未知'}")
         saved = save_audio_bytes(settings, store, data, ext)
+        store.record_user_asset(user, saved["id"])
         duration = 0.0
         sample_rate = 24000
         channels = 1
@@ -941,6 +955,7 @@ def create_app(
             raise HTTPException(502, str(exc))
         ext = ".flac" if payload["format"] == "flac" else ".wav"
         saved = save_audio_bytes(settings, store, fetched.content, ext)
+        store.record_user_asset(user, saved["id"])
         return {
             **saved,
             "duration": float(res.get("duration") or 0.0),

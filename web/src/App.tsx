@@ -210,12 +210,15 @@ export default function App() {
     const tick = async () => {
       if (dead || lockModeRef.current === 'lost' || lockModeRef.current === 'loading') return
       const curBoard = boardIdRef.current ?? undefined
+      const isWriter = lockModeRef.current === 'writer'
       try {
-        const res = await api.userLock('heartbeat', curBoard)
+        // Writers use 'acquire' so an expired lease (background tab throttling or server restart) is
+        // silently reclaimed when nobody else took it; guests use 'heartbeat' so they never auto-steal.
+        const res = await api.userLock(isWriter ? 'acquire' : 'heartbeat', curBoard)
         if (dead) return
         setHolderIp(res.holder_ip || '')
         if (curBoard && typeof res.rev === 'number') setServerRev({ boardId: curBoard, rev: res.rev })
-        if (lockModeRef.current === 'writer') {
+        if (isWriter) {
           if (!res.owner) {
             if (dirtyCheckRef.current?.()) {
               setLockMode('lost')

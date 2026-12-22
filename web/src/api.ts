@@ -170,8 +170,12 @@ const json = (method: string, body: unknown): RequestInit => ({
 })
 
 export interface LibraryItem {
-  asset: string; w: number; h: number; created: number; deleted_at?: number | null; prompt?: string; model?: string
+  asset: string; kind?: 'image' | 'video' | 'audio'; mime?: string; w: number; h: number; created: number; deleted_at?: number | null; in_use?: boolean
+  prompt?: string; model?: string; label?: string
   refs?: string[]; ref_metas?: { assetId: string; w: number; h: number }[]; ratio?: string; size?: string; quality?: string
+  resolution?: string; sound?: boolean
+  duration?: number; sample_rate?: number; channels?: number; voice_desc?: string; seed?: number; used_seed?: number
+  audio_options?: Record<string, unknown>
 }
 
 export interface UserLockState {
@@ -180,6 +184,8 @@ export interface UserLockState {
 
 export const api = {
   library: () => call<{ generated: LibraryItem[]; uploaded: LibraryItem[] }>('/api/library'),
+  deleteLibraryItems: (assets: string[]) =>
+    call<{ deleted: number; skipped: number; skipped_ids: string[]; freed_bytes: number }>('/api/library/delete', json('POST', { assets })),
   models: () => call<{ models: ModelInfo[]; max_count: number; upscale?: UpscaleInfo }>('/api/models'),
   usage: () => call<{ credits: number | null; image_daily: { name: string; used: number; limit: number }[]; date?: string; gpt?: GptQuota | null }>('/api/usage'),
   users: () => call<{ users: UserInfo[] }>('/api/users').then(r => r.users),

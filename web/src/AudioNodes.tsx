@@ -4,7 +4,7 @@ import { Handle, NodeResizer, Position, type NodeProps } from '@xyflow/react'
 import { api, assetUrl, downloadUrl, type AudioModelInfo, type AudioModelParam } from './api'
 import { useCanvas } from './CanvasContext'
 import { copyPlainText } from './clipboard'
-import { AudioIcon, ExpandIcon, RetryIcon, SparkleIcon, WaveIcon } from './icons'
+import { AudioIcon, ChevronIcon, ExpandIcon, RetryIcon, SparkleIcon, WaveIcon } from './icons'
 import type { AGenNodeType, AudioNodeType } from './types'
 
 /** Fallback model definitions matching the 2 installed local models before /api/audio/models resolves. */
@@ -190,7 +190,7 @@ function AudioModelMenu({ models, value, active, onPick, onOpen }: {
               onClick={() => { if (!open) onOpen(); setOpen(o => !o) }}>
         <AudioIcon className="ico-model" />
         <span className="model-name">{value?.name ?? '…'}</span>
-        <span className="caret">{open ? '▴' : '▾'}</span>
+        <span className={`caret${open ? ' up' : ''}`}><ChevronIcon size={13} /></span>
       </button>
       {open && (
         <div className="model-menu nowheel nopan nodrag" role="listbox">
@@ -337,8 +337,8 @@ export const AudioGenNode = memo(function AudioGenNode({ id, data, selected }: N
   }, [open, advOpen])
 
   const seed = typeof data.seed === 'number' ? data.seed : -1
-  const count = Math.max(1, Math.min(4, data.count || 1))
-  const summary = `${seed < 0 ? '随机种子' : `种子 ${seed}`} · ${count} 条`
+  const summary = seed < 0 ? '随机种子' : `种子 ${seed}`
+  const previewing = !!data.streamPreview && data.jobs.some(j => j.status === 'queued' || j.status === 'running')
 
   return (
     <>
@@ -415,11 +415,12 @@ export const AudioGenNode = memo(function AudioGenNode({ id, data, selected }: N
 
       <div className="foot nodrag">
         <button className={`summary${open ? ' open' : ''}`} onClick={() => setOpen(o => !o)} title="音频参数设置">
-          {summary} <span className="caret">▾</span>
+          {summary} <span className={`caret${open ? ' up' : ''}`}><ChevronIcon size={13} /></span>
         </button>
         <AudioModelMenu models={models} value={model} active={!!selected} onPick={key => patch({ model: key })} onOpen={() => { setOpen(false); refresh(true) }} />
         <button className="primary" disabled={!canRun || canvas.submitting.has(id)} onClick={() => canvas.generateAudio(id)}>
-          <SparkleIcon className="ico-spark" />{canvas.submitting.has(id) ? '提交中…' : '生成'}
+          {previewing ? <RetryIcon className="ico-spark" /> : <SparkleIcon className="ico-spark" />}
+          {canvas.submitting.has(id) ? '提交中…' : previewing ? '重新生成' : '生成'}
         </button>
       </div>
 
@@ -431,7 +432,7 @@ export const AudioGenNode = memo(function AudioGenNode({ id, data, selected }: N
           <div className="adv-section">
             <div className="adv-header">
               <button className={`adv-toggle${advOpen ? ' open' : ''}`} onClick={() => setAdvOpen(v => !v)}>
-                <span>{advOpen ? '▾' : '▸'} 进阶参数</span>
+                <span className="adv-toggle-lbl"><span className={`caret${advOpen ? '' : ' right'}`}><ChevronIcon size={13} /></span> 进阶参数</span>
                 <span className="adv-badge">{advOpen ? '点击收起' : '默认折叠'}</span>
               </button>
               {advOpen && (
@@ -467,13 +468,6 @@ export const AudioGenNode = memo(function AudioGenNode({ id, data, selected }: N
               )}
             </div>
           </div>
-
-          <div className="pop-label">一次生成</div>
-          <div className="seg">
-            {[1, 2, 3, 4].map(n => (
-              <button key={n} className={n === count ? 'on' : ''} onClick={() => patch({ count: n })}>{n} 条</button>
-            ))}
-          </div>
         </div>
       )}
 
@@ -504,15 +498,28 @@ function useLivePcmPreview(jobId: string | undefined, enabled: boolean) {
   const mutedRef = useRef(false)
   mutedRef.current = muted
   const ctxRef = useRef<AudioContext | null>(null)
+  const gainRef = useRef<GainNode | null>(null)
   const firstStartRef = useRef<number | null>(null)
   const nextTimeRef = useRef(0)
 
   const stop = useCallback(() => {
     const ctx = ctxRef.current
     ctxRef.current = null
+    gainRef.current = null
     firstStartRef.current = null
     nextTimeRef.current = 0
     if (ctx) void ctx.close().catch(() => {})
+  }, [])
+
+  const toggleMute = useCallback(() => {
+    setMuted(prev => {
+      const next = !prev
+      mutedRef.current = next
+      if (gainRef.current && ctxRef.current) {
+        gainRef.current.gain.setValueAtTime(next ? 0 : 1, ctxRef.current.currentTime)
+      }
+      return next
+    })
   }, [])
 
   const getPosition = useCallback(() => {
@@ -538,16 +545,20 @@ function useLivePcmPreview(jobId: string | undefined, enabled: boolean) {
       if (!ctxRef.current) {
         const AC = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
         const ctx = new AC({ sampleRate: sr || 24000 })
+        const gain = ctx.createGain()
+        gain.gain.value = mutedRef.current ? 0 : 1
+        gain.connect(ctx.destination)
         ctxRef.current = ctx
+        gainRef.current = gain
         firstStartRef.current = null
         nextTimeRef.current = ctx.currentTime + 0.04
       }
       if (ctxRef.current.state === 'suspended') void ctxRef.current.resume()
-      return ctxRef.current
+      return { ac: ctxRef.current, gain: gainRef.current! }
     }
 
     es.addEventListener('chunk', (ev: MessageEvent) => {
-      if (closed || mutedRef.current) return
+      if (closed) return
       try {
         const msg = JSON.parse(ev.data) as { pcm_b64?: string; sample_rate?: number; channels?: number }
         if (!msg.pcm_b64) return
@@ -559,7 +570,7 @@ function useLivePcmPreview(jobId: string | undefined, enabled: boolean) {
         const sr = msg.sample_rate || 24000
         const ch = Math.max(1, msg.channels || 1)
         const frames = Math.floor(pcm16.length / ch)
-        const ac = ensureCtx(sr)
+        const { ac, gain } = ensureCtx(sr)
         const buf = ac.createBuffer(ch, frames, sr)
         for (let c = 0; c < ch; c++) {
           const out = buf.getChannelData(c)
@@ -567,7 +578,7 @@ function useLivePcmPreview(jobId: string | undefined, enabled: boolean) {
         }
         const src = ac.createBufferSource()
         src.buffer = buf
-        src.connect(ac.destination)
+        src.connect(gain)
         const startAt = Math.max(ac.currentTime + 0.01, nextTimeRef.current)
         if (firstStartRef.current === null) firstStartRef.current = startAt
         src.start(startAt)
@@ -584,7 +595,7 @@ function useLivePcmPreview(jobId: string | undefined, enabled: boolean) {
     }
   }, [jobId, enabled])
 
-  return { muted, toggleMute: () => setMuted(m => !m), getPosition, hasAudio, stop }
+  return { muted, toggleMute, getPosition, hasAudio, stop }
 }
 
 export const AudioNode = memo(function AudioNode({ id, data, selected }: NodeProps<AudioNodeType>) {
@@ -834,7 +845,7 @@ function AudioResultCard({ data, selected, durStr, edited, handoff }: {
       </div>
 
       <div className="ac-center">
-        <div className="ac-viz nodrag nopan" onClick={toggle} title={playing ? '暂停' : '播放'} role="button" aria-label={playing ? '暂停' : '播放'}>
+        <div className={`ac-viz nodrag nopan${playing ? ' playing' : ''}`} onClick={toggle} title={playing ? '暂停' : '播放'} role="button" aria-label={playing ? '暂停' : '播放'}>
           {VIZ_BARS.map((b, i) => (
             <div key={i} className={`ac-bar${b.tone ? ' ' + b.tone : ''}`} style={{ '--track-h': `${b.track}px` } as React.CSSProperties} />
           ))}

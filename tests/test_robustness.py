@@ -178,3 +178,45 @@ def test_deleted_board_image_stays_in_library_and_bubbles_to_top(tmp_path):
         assert len(up) == 2
         assert up[0]["asset"] == a1 and up[0]["deleted_at"] is not None
         assert up[1]["asset"] == a2 and up[1]["deleted_at"] is None
+
+
+def test_deleted_audio_appears_at_top_of_library(tmp_path):
+    app, _ = make_app(tmp_path)
+    with TestClient(app) as client:
+        client.headers["X-User"] = paid_user(app, client, "小明")
+        # upload a minimal WAV file and place it on a board, then delete it
+        wav = b"RIFF$\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80>\x00\x00\x00}\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00"
+        aud = client.post("/api/audio/upload", content=wav, headers={"X-File-Name": "clip.wav"}).json()["id"]
+        bid = client.post("/api/boards", json={"name": "b"}).json()["id"]
+        client.put(f"/api/boards/{bid}", json={"data": {"nodes": [
+            {"id": "aud_1", "type": "audio", "data": {"assetId": aud}},
+        ]}})
+        client.put(f"/api/boards/{bid}", json={"data": {"nodes": []}})
+        up = client.get("/api/library").json()["uploaded"]
+        assert len(up) == 1
+        assert up[0]["asset"] == aud and up[0]["kind"] == "audio" and up[0]["deleted_at"] is not None
+
+
+def test_library_batch_delete_skips_in_use_and_removes_unused(tmp_path):
+    app, _ = make_app(tmp_path)
+    with TestClient(app) as client:
+        client.headers["X-User"] = paid_user(app, client, "小明")
+        a_keep = client.post("/api/assets", content=png(color=(1, 2, 3), size=(32, 32))).json()["id"]
+        a_del = client.post("/api/assets", content=png(color=(4, 5, 6), size=(32, 32))).json()["id"]
+        bid = client.post("/api/boards", json={"name": "b"}).json()["id"]
+        # put a_keep on the board, leave a_del off the board
+        client.put(f"/api/boards/{bid}", json={"data": {"nodes": [
+            {"id": "n1", "type": "image", "data": {"assetId": a_keep}},
+        ]}})
+        lib = client.get("/api/library").json()["uploaded"]
+        by_id = {x["asset"]: x for x in lib}
+        assert by_id[a_keep]["in_use"] is True
+        assert by_id[a_del]["in_use"] is False
+        # batch delete both: a_keep is safely skipped, a_del is deleted from library & disk
+        res = client.post("/api/library/delete", json={"assets": [a_keep, a_del]}).json()
+        assert res["deleted"] == 1 and res["skipped"] == 1 and res["skipped_ids"] == [a_keep]
+        assert res["freed_bytes"] > 0
+        lib2 = client.get("/api/library").json()["uploaded"]
+        assert [x["asset"] for x in lib2] == [a_keep]
+        assert not (app.state.settings.assets_dir / a_del).exists()
+        assert (app.state.settings.assets_dir / a_keep).exists()
