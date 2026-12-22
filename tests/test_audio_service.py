@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 from audio_service.app import create_audio_app
 from audio_service.config import AudioSettings, discover_models, load_audio_settings
 from audio_service.editor_dsp import normalize_clips, project_track_to_clips
-from audio_service.engine import EngineManager, split_text_for_voice_lock
+from audio_service.engine import EngineManager, _concat_wav_chunks, split_text_for_voice_lock, target_breath_gap_ms
 from server.app import create_app
 from server.audio_client import AudioServiceClient
 from server.config import Settings
@@ -458,6 +458,19 @@ class AudioServiceTests(unittest.TestCase):
                     await em.shutdown()
 
         asyncio.run(scenario())
+
+    def test_breath_pause_inserted_between_chunks(self) -> None:
+        self.assertEqual(target_breath_gap_ms("第一句结束。"), 300)
+        self.assertEqual(target_breath_gap_ms("逗号停顿，"), 180)
+        self.assertEqual(target_breath_gap_ms("普通切分片段"), 130)
+
+        w1 = make_sine_wav(0.3, 24000, 220.0)
+        w2 = make_sine_wav(0.3, 24000, 330.0)
+        stitched = _concat_wav_chunks([w1, w2], ["第一句结束。", "第二句开始。"])
+        with wave.open(io.BytesIO(stitched), "rb") as wf:
+            # 0.3s + 0.3s + 0.3s breath pause = ~0.9s
+            dur = wf.getnframes() / float(wf.getframerate())
+            self.assertAlmostEqual(dur, 0.9, delta=0.02)
 
 
 if __name__ == "__main__":

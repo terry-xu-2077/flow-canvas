@@ -1,6 +1,7 @@
 """Manages the local audiocpp_server subprocess, lazy model loading, and 5-minute idle unloading."""
 from __future__ import annotations
 
+import array
 import asyncio
 import base64
 import io
@@ -45,26 +46,144 @@ def _wrap_pcm_as_wav(pcm_bytes: bytes, sample_rate: int, channels: int = 1, samp
     return buf.getvalue()
 
 
-def _concat_wav_chunks(wav_list: list[bytes]) -> bytes:
-    """Concatenate multiple compatible WAV buffers into one WAV."""
+def target_breath_gap_ms(prev_chunk_text: str) -> int:
+    """Return natural breath-pause duration (ms) after a TTS text chunk based on punctuation."""
+    raw = prev_chunk_text or ""
+    stripped = raw.rstrip().rstrip("”’\"')】》>」』")
+    if not stripped:
+        return 140
+    if raw.endswith("\n") or stripped[-1] in "。！？!?；;":
+        return 300
+    if stripped[-1] in "，、,;：:":
+        return 180
+    return 130
+
+
+def _measure_edge_silence_ms(
+    pcm_bytes: bytes,
+    sample_rate: int,
+    channels: int,
+    *,
+    from_end: bool,
+    threshold: int = 96,
+    max_scan_ms: int = 400,
+) -> float:
+    """Measure leading or trailing near-silence duration (ms) in 16-bit PCM bytes."""
+    if not pcm_bytes or sample_rate <= 0 or channels <= 0:
+        return 0.0
+    frame_bytes = channels * 2
+    usable = (len(pcm_bytes) // frame_bytes) * frame_bytes
+    if usable <= 0:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(pcm_bytes[:usable])
+    total_frames = len(samples) // channels
+    limit = min(total_frames, max(1, int(sample_rate * max_scan_ms / 1000.0)))
+    silent = 0
+    if from_end:
+        for step in range(limit):
+            base = (total_frames - 1 - step) * channels
+            if max(abs(samples[base + c]) for c in range(channels)) > threshold:
+                break
+            silent += 1
+    else:
+        for step in range(limit):
+            base = step * channels
+            if max(abs(samples[base + c]) for c in range(channels)) > threshold:
+                break
+            silent += 1
+    return silent * 1000.0 / float(sample_rate)
+
+
+def _compute_breath_pad_bytes(
+    prev_text: str,
+    prev_tail_silence_ms: float,
+    next_head_silence_ms: float,
+    sample_rate: int,
+    channels: int,
+    sampwidth: int = 2,
+) -> bytes:
+    """Return zero-PCM breath-pause bytes needed to reach target_breath_gap_ms."""
+    target_ms = target_breath_gap_ms(prev_text)
+    pad_ms = max(0.0, float(target_ms) - (prev_tail_silence_ms + next_head_silence_ms))
+    pad_frames = int(round(sample_rate * pad_ms / 1000.0))
+    if pad_frames <= 0:
+        return b""
+    return b"\x00" * (pad_frames * channels * sampwidth)
+
+
+def _fade_pcm_edge(
+    pcm_bytes: bytes,
+    sample_rate: int,
+    channels: int,
+    sampwidth: int,
+    *,
+    fade_in: bool = False,
+    fade_out: bool = False,
+    fade_ms: float = 6.0,
+) -> bytes:
+    """Apply a short 6 ms linear ramp at the start/end of 16-bit PCM to avoid splice clicks."""
+    if sampwidth != 2 or (not fade_in and not fade_out) or not pcm_bytes or sample_rate <= 0:
+        return pcm_bytes
+    frame_bytes = channels * 2
+    usable = (len(pcm_bytes) // frame_bytes) * frame_bytes
+    if usable <= 0:
+        return pcm_bytes
+    samples = array.array("h")
+    samples.frombytes(pcm_bytes[:usable])
+    total_frames = len(samples) // channels
+    fade_frames = min(total_frames // 2 if (fade_in and fade_out) else total_frames, max(1, int(sample_rate * fade_ms / 1000.0)))
+    if fade_frames <= 1:
+        return pcm_bytes
+    if fade_in:
+        for i in range(fade_frames):
+            gain = i / float(fade_frames)
+            base = i * channels
+            for c in range(channels):
+                samples[base + c] = int(samples[base + c] * gain)
+    if fade_out:
+        for i in range(fade_frames):
+            gain = i / float(fade_frames)
+            base = (total_frames - 1 - i) * channels
+            for c in range(channels):
+                samples[base + c] = int(samples[base + c] * gain)
+    return samples.tobytes() + pcm_bytes[usable:]
+
+
+def _concat_wav_chunks(wav_list: list[bytes], chunk_texts: Optional[list[str]] = None) -> bytes:
+    """Concatenate multiple compatible WAV buffers with natural breath pauses and anti-click fades."""
     if len(wav_list) == 1:
         return wav_list[0]
     buf = io.BytesIO()
     params = None
-    frames_out: list[bytes] = []
+    pcm_parts: list[bytes] = []
     for raw in wav_list:
         with wave.open(io.BytesIO(raw), "rb") as wf:
             p = (wf.getnchannels(), wf.getsampwidth(), wf.getframerate())
             if params is None:
                 params = p
-            frames_out.append(wf.readframes(wf.getnframes()))
+            pcm_parts.append(wf.readframes(wf.getnframes()))
     if params is None:
         return b""
+    channels, sampwidth, sample_rate = params
+    stitched: list[bytes] = []
+    for idx, part in enumerate(pcm_parts):
+        if idx > 0 and stitched:
+            prev_part = stitched[-1]
+            prev_tail_ms = _measure_edge_silence_ms(prev_part, sample_rate, channels, from_end=True) if sampwidth == 2 else 0.0
+            next_head_ms = _measure_edge_silence_ms(part, sample_rate, channels, from_end=False) if sampwidth == 2 else 0.0
+            prev_text = chunk_texts[idx - 1] if (chunk_texts and idx - 1 < len(chunk_texts)) else ""
+            gap = _compute_breath_pad_bytes(prev_text, prev_tail_ms, next_head_ms, sample_rate, channels, sampwidth)
+            stitched[-1] = _fade_pcm_edge(prev_part, sample_rate, channels, sampwidth, fade_out=True)
+            if gap:
+                stitched.append(gap)
+            part = _fade_pcm_edge(part, sample_rate, channels, sampwidth, fade_in=True)
+        stitched.append(part)
     with wave.open(buf, "wb") as out:
-        out.setnchannels(params[0])
-        out.setsampwidth(params[1])
-        out.setframerate(params[2])
-        out.writeframes(b"".join(frames_out))
+        out.setnchannels(channels)
+        out.setsampwidth(sampwidth)
+        out.setframerate(sample_rate)
+        out.writeframes(b"".join(stitched))
     return buf.getvalue()
 
 
@@ -502,7 +621,7 @@ class EngineManager:
                         anchor_path = self.settings.runtime_dir / f"voice_anchor_{uuid.uuid4().hex[:12]}.wav"
                         anchor_path.write_bytes(r.content)
 
-                wav_bytes = _concat_wav_chunks(wav_parts)
+                wav_bytes = _concat_wav_chunks(wav_parts, chunks)
                 duration, sr, ch = _parse_wav_info(wav_bytes)
                 return wav_bytes, {
                     "model": model["key"],
@@ -553,6 +672,7 @@ class EngineManager:
                 sample_rate = 24000
                 channels = 1
                 pcm_chunks: list[bytes] = []
+                prev_chunk_pcm_tail = b""
                 meta_sent = False
                 stream_ok = False
 
@@ -560,6 +680,8 @@ class EngineManager:
                     for idx, chunk_text in enumerate(chunks):
                         sub_payload = self._chunk_payload(payload, model, chunk_text, idx, chunks, used_seed, anchor_path)
                         chunk_pcm: list[bytes] = []
+                        chunk_tail = b""
+                        first_pkt_in_chunk = True
                         async with self._http().stream("POST", "/v1/audio/speech", json=sub_payload) as resp:
                             if resp.status_code == 200 and "text/event-stream" in (resp.headers.get("content-type") or ""):
                                 stream_ok = True
@@ -595,7 +717,38 @@ class EngineManager:
                                                     }
                                                 if isinstance(audio_b64, str) and audio_b64:
                                                     pcm_raw = base64.b64decode(audio_b64)
+                                                    if first_pkt_in_chunk:
+                                                        first_pkt_in_chunk = False
+                                                        if idx > 0:
+                                                            prev_tail_ms = _measure_edge_silence_ms(
+                                                                prev_chunk_pcm_tail, sample_rate, channels, from_end=True
+                                                            )
+                                                            next_head_ms = _measure_edge_silence_ms(
+                                                                pcm_raw, sample_rate, channels, from_end=False
+                                                            )
+                                                            gap_bytes = _compute_breath_pad_bytes(
+                                                                chunks[idx - 1],
+                                                                prev_tail_ms,
+                                                                next_head_ms,
+                                                                sample_rate,
+                                                                channels,
+                                                                2,
+                                                            )
+                                                            if gap_bytes:
+                                                                pcm_chunks.append(gap_bytes)
+                                                                yield {
+                                                                    "event": "chunk",
+                                                                    "data": {
+                                                                        "pcm_b64": base64.b64encode(gap_bytes).decode("ascii"),
+                                                                        "sample_rate": sample_rate,
+                                                                        "channels": channels,
+                                                                    },
+                                                                }
+                                                            pcm_raw = _fade_pcm_edge(pcm_raw, sample_rate, channels, 2, fade_in=True)
+                                                            audio_b64 = base64.b64encode(pcm_raw).decode("ascii")
                                                     pcm_chunks.append(pcm_raw)
+                                                    tail_cap = max(2, sample_rate * channels)
+                                                    chunk_tail = (chunk_tail + pcm_raw)[-tail_cap:]
                                                     if idx == 0:
                                                         chunk_pcm.append(pcm_raw)
                                                     yield {
@@ -609,6 +762,7 @@ class EngineManager:
                                         continue
                                     if line.startswith("data:"):
                                         data_lines.append(line[5:].strip())
+                                prev_chunk_pcm_tail = chunk_tail
                                 if idx == 0 and len(chunks) > 1 and model["family"] == "breeze_tts" and chunk_pcm:
                                     self.settings.runtime_dir.mkdir(parents=True, exist_ok=True)
                                     anchor_path = self.settings.runtime_dir / f"voice_anchor_{uuid.uuid4().hex[:12]}.wav"
@@ -679,7 +833,7 @@ class EngineManager:
                         self.settings.runtime_dir.mkdir(parents=True, exist_ok=True)
                         anchor_path = self.settings.runtime_dir / f"voice_anchor_{uuid.uuid4().hex[:12]}.wav"
                         anchor_path.write_bytes(r.content)
-                wav_bytes = _concat_wav_chunks(wav_parts)
+                wav_bytes = _concat_wav_chunks(wav_parts, chunks)
                 dur, sr, ch = _parse_wav_info(wav_bytes)
                 yield {
                     "event": "meta",
