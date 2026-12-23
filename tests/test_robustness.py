@@ -133,6 +133,21 @@ def test_user_lock_first_writer_second_guest_and_takeover(tmp_path):
         assert any(u["id"] == uid and u["online"] is False for u in users)
 
 
+def test_user_lock_never_expires_on_idle(tmp_path):
+    app, _ = make_app(tmp_path)
+    with TestClient(app) as client:
+        uid = paid_user(app, client, "小明")
+        client.headers["X-User"] = uid
+        r1 = client.post("/api/user/lock", json={"client_id": "owner-tab", "action": "acquire"}).json()
+        assert r1["owner"] is True and r1["locked"] is False
+        # even without heartbeats, another tab calling acquire cannot steal the lock
+        r2 = client.post("/api/user/lock", json={"client_id": "guest-tab", "action": "acquire"}).json()
+        assert r2["owner"] is False and r2["locked"] is True
+        # owner still retains ownership on heartbeat
+        hb1 = client.post("/api/user/lock", json={"client_id": "owner-tab", "action": "heartbeat"}).json()
+        assert hb1["owner"] is True and hb1["locked"] is False
+
+
 def test_library_returns_generation_params_and_refs(tmp_path):
     app, _ = make_app(tmp_path)
     with TestClient(app) as client:

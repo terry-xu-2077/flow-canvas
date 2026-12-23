@@ -18,6 +18,17 @@ function useHashBoard(): [string | null, (id: string | null) => void] {
   return [id, (next) => { location.hash = next ? `#/b/${next}` : '#/' }]
 }
 
+const GUEST_MODE_KEY = 'fc_guest_mode'
+const isGuestSession = (uid: string) => {
+  try { return sessionStorage.getItem(GUEST_MODE_KEY) === uid } catch { return false }
+}
+const setGuestSession = (uid: string | null) => {
+  try {
+    if (uid) sessionStorage.setItem(GUEST_MODE_KEY, uid)
+    else sessionStorage.removeItem(GUEST_MODE_KEY)
+  } catch { /* ignore */ }
+}
+
 function Login({ onDone }: { onDone: () => void }) {
   const [users, setUsers] = useState<UserInfo[] | null>(null)
   const [error, setError] = useState('')
@@ -27,7 +38,11 @@ function Login({ onDone }: { onDone: () => void }) {
   const [busy, setBusy] = useState(false)
   const ok = NAME_RE.test(name.trim())
   useEffect(() => { api.users().then(setUsers).catch(() => setUsers([])) }, [])
-  const enter = (id: string) => { setUser(id); onDone() }
+  const enter = (u: UserInfo) => {
+    setGuestSession(u.online ? u.id : null)
+    setUser(u.id)
+    onDone()
+  }
   return (
     <div className="center-msg login">
       <div className="login-head">
@@ -40,7 +55,7 @@ function Login({ onDone }: { onDone: () => void }) {
             key={u.id}
             className={`user-chip${u.online ? ' online' : ''}`}
             title={u.online ? `该用户正在使用中${u.holder_ip ? `（${u.holder_ip === '127.0.0.1' ? '本机' : u.holder_ip}）` : ''}，点击将以访客只读模式查看其所有画布` : undefined}
-            onClick={() => enter(u.id)}
+            onClick={() => enter(u)}
           >
             <Avatar name={u.name} avatar={u.avatar} size={22} />
             {u.name}
@@ -59,6 +74,7 @@ function Login({ onDone }: { onDone: () => void }) {
                   setBusy(true)
                   try {
                     const created = await api.createUser(name.trim())
+                    setGuestSession(null)
                     setUser(created.id)
                     // the avatar needs the new login (uploads and profile updates are per user); failing here must not block entering
                     if (choice.kind !== 'none') { try { await api.updateMe({ avatar: await resolveAvatar(choice) }) } catch { /* keep the initial letter */ } }
@@ -196,15 +212,22 @@ export default function App() {
     if (!user) { setLockMode('loading'); setHolderIp(''); setServerRev(null); return }
     let dead = false
     setLockMode('loading')
+    const guestOnly = isGuestSession(user)
     Promise.all([
       api.me().then(u => { setUser(u.id); return u }),
-      api.userLock('acquire', boardIdRef.current ?? undefined).catch(() => ({ owner: true, locked: false, holder_ip: '' })),
-    ]).then(([, lock]) => {
+      api.userLock(guestOnly ? 'heartbeat' : 'acquire', boardIdRef.current ?? undefined).catch(() => ({ owner: !guestOnly, locked: guestOnly, holder_ip: '' })),
+    ]).then(([me, lock]) => {
       if (dead) return
-      setLockMode(lock.owner ? 'writer' : 'readonly')
+      if (lock.owner) {
+        setGuestSession(null)
+        setLockMode('writer')
+      } else {
+        setGuestSession(me.id)
+        setLockMode(lock.locked ? 'readonly' : 'available')
+      }
       setHolderIp(lock.holder_ip || '')
     }).catch(e => {
-      if (!dead && (e as { status?: number }).status === 401) { clearUser(); setUserState('') }
+      if (!dead && (e as { status?: number }).status === 401) { setGuestSession(null); clearUser(); setUserState('') }
     })
 
     const tick = async () => {
@@ -254,15 +277,18 @@ export default function App() {
     const lock = await api.userLock(force ? 'takeover' : 'acquire', boardIdRef.current ?? undefined)
     setHolderIp(lock.holder_ip || '')
     if (lock.owner) {
+      setGuestSession(null)
       setLockMode('writer')
       return true
     }
-    setLockMode('readonly')
+    setGuestSession(getUser() || null)
+    setLockMode(lock.locked ? 'readonly' : 'available')
     return false
   }, [holderIp])
 
   const logout = useCallback(() => {
     if (lockModeRef.current === 'writer') void api.userLock('release', undefined, true).catch(() => {})
+    setGuestSession(null)
     clearUser()
     openBoard(null)
     setUserState('')
@@ -282,8 +308,14 @@ export default function App() {
         onTakeover={takeoverOrAcquire}
         onLockLost={() => setLockMode('lost')}
         onRefreshLock={async () => {
-          const lock = await api.userLock('acquire', boardId).catch(() => ({ owner: false, locked: true, holder_ip: '' }))
-          setLockMode(lock.owner ? 'writer' : 'readonly')
+          const lock = await api.userLock('heartbeat', boardId).catch(() => ({ owner: false, locked: true, holder_ip: '' }))
+          if (lock.owner) {
+            setGuestSession(null)
+            setLockMode('writer')
+          } else {
+            setGuestSession(getUser() || null)
+            setLockMode(lock.locked ? 'readonly' : 'available')
+          }
           setHolderIp(lock.holder_ip || '')
         }}
       />

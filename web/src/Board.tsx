@@ -155,6 +155,7 @@ function BoardInner({ boardId, onBack, lockMode, holderIp, serverRev, dirtyCheck
   useEffect(() => { if (readOnly) setLibOpen(false) }, [readOnly])
   const dragging = useRef(false)   // no autosave (serialising the whole board) while a node is being dragged
   const saveChain = useRef<Promise<void>>(Promise.resolve())
+  const savingCountRef = useRef(0) // in-flight saves; suppresses false heartbeat rev-mismatch conflicts
   const fileInput = useRef<HTMLInputElement>(null)
   nodesRef.current = nodes
   edgesRef.current = edges
@@ -223,6 +224,8 @@ function BoardInner({ boardId, onBack, lockMode, holderIp, serverRev, dirtyCheck
       return () => { dead = true }
     }
     if (lockMode === 'writer') {
+      // Ignore heartbeat rev bumps while our own save is in flight (server already incremented rev before PUT responds).
+      if (savingCountRef.current > 0) return
       const dirty = !!lastSaved.current && JSON.stringify(serialize(nodesRef.current, edgesRef.current)) !== lastSaved.current
       if (dirty) onLockLost()
       else {
@@ -235,6 +238,7 @@ function BoardInner({ boardId, onBack, lockMode, holderIp, serverRev, dirtyCheck
 
   // ---- autosave (debounced; skips when nothing meaningful changed; only the user lock holder writes)
   const saveNow = useCallback((keepalive = false) => {
+    savingCountRef.current += 1
     saveChain.current = saveChain.current.then(async () => {
       if (lockModeRef.current !== 'writer' || boardRev.current === 'conflict' || !lastSaved.current) return
       const payload = serialize(nodesRef.current, edgesRef.current)
@@ -254,6 +258,8 @@ function BoardInner({ boardId, onBack, lockMode, holderIp, serverRev, dirtyCheck
           onLockLost()
         } else setSaveState('error')
       }
+    }).finally(() => {
+      savingCountRef.current = Math.max(0, savingCountRef.current - 1)
     })
     return saveChain.current
   }, [boardId, backupLocalBoard, onLockLost])

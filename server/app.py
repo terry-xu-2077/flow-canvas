@@ -110,53 +110,38 @@ class LockBody(BaseModel):
 
 
 class UserLocks:
-    """In-memory per-user write lease: first tab to select a user gets write access to all their boards;
-    later tabs selecting that user enter guest read-only mode until the owner leaves or they take over."""
-    def __init__(self, ttl: float = 120.0):
-        self.ttl = ttl
+    """In-memory per-user write lock: first tab to enter a user owns write access to all their boards
+    with no idle timeout; later tabs enter guest read-only mode until the owner explicitly leaves
+    (release) or a guest explicitly takes over."""
+    def __init__(self):
         self._lock = threading.Lock()
         self._entries: dict[str, dict[str, Any]] = {}
 
-    def _active(self, user: str, now: float) -> Optional[dict[str, Any]]:
-        entry = self._entries.get(user)
-        if entry and entry["expires"] <= now:
-            del self._entries[user]
-            return None
-        return entry
-
     def online_map(self) -> dict[str, str]:
-        now = time.monotonic()
         with self._lock:
-            expired = [u for u, e in self._entries.items() if e["expires"] <= now]
-            for u in expired:
-                del self._entries[u]
             return {u: e["ip"] for u, e in self._entries.items()}
 
     def acquire(self, user: str, client_id: str, ip: str, force: bool = False) -> dict[str, Any]:
-        now = time.monotonic()
         with self._lock:
-            cur = self._active(user, now)
+            cur = self._entries.get(user)
             if cur is None or cur["client_id"] == client_id or force:
-                self._entries[user] = {"client_id": client_id, "ip": ip, "expires": now + self.ttl}
+                self._entries[user] = {"client_id": client_id, "ip": ip}
                 return {"owner": True, "locked": False, "holder_ip": ip}
             return {"owner": False, "locked": True, "holder_ip": cur["ip"]}
 
     def heartbeat(self, user: str, client_id: str, ip: str) -> dict[str, Any]:
-        now = time.monotonic()
         with self._lock:
-            cur = self._active(user, now)
+            cur = self._entries.get(user)
             if cur is None:
                 return {"owner": False, "locked": False, "holder_ip": ""}
             if cur["client_id"] == client_id:
-                cur["expires"] = now + self.ttl
                 cur["ip"] = ip
                 return {"owner": True, "locked": False, "holder_ip": ip}
             return {"owner": False, "locked": True, "holder_ip": cur["ip"]}
 
     def release(self, user: str, client_id: str) -> dict[str, Any]:
-        now = time.monotonic()
         with self._lock:
-            cur = self._active(user, now)
+            cur = self._entries.get(user)
             if cur and cur["client_id"] == client_id:
                 del self._entries[user]
                 return {"owner": False, "locked": False, "holder_ip": ""}
@@ -165,17 +150,15 @@ class UserLocks:
             return {"owner": False, "locked": False, "holder_ip": ""}
 
     def is_locked_by_other(self, user: str, client_id: str) -> bool:
-        now = time.monotonic()
         with self._lock:
-            cur = self._active(user, now)
+            cur = self._entries.get(user)
             return cur is not None and cur["client_id"] != client_id
 
     def touch(self, user: str, client_id: str, ip: str) -> None:
-        now = time.monotonic()
         with self._lock:
-            cur = self._active(user, now)
+            cur = self._entries.get(user)
             if cur is None or cur["client_id"] == client_id:
-                self._entries[user] = {"client_id": client_id, "ip": ip, "expires": now + self.ttl}
+                self._entries[user] = {"client_id": client_id, "ip": ip}
 
 
 def create_app(
