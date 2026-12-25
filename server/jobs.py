@@ -10,7 +10,7 @@ import time
 import uuid
 import weakref
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Callable, Optional
 
 from PIL import Image
 
@@ -68,12 +68,14 @@ class JobRunner:
         gateway: GatewayClient,
         audio: Optional[AudioServiceClient] = None,
         upscale: Optional[UpscaleServiceClient] = None,
+        on_job_finish: Optional[Callable[[str], None]] = None,
     ):
         self.settings = settings
         self.store = store
         self.gateway = gateway
         self.audio = audio
         self._upscale_client = upscale
+        self.on_job_finish = on_job_finish
         self.poll_interval = 3.0   # seconds between status checks of a gateway task
         self._user_sems: dict[str, asyncio.Semaphore] = {}   # per-user gate for Flow images
         self._tasks: dict[str, asyncio.Task] = {}
@@ -211,6 +213,12 @@ class JobRunner:
         except Exception as exc:  # keep one bad job from killing the runner
             self.store.update_job(job_id, status="failed", finished=time.time(),
                                   error=f"{type(exc).__name__}: {exc}"[:400])
+        finally:
+            if not self._closing and self.on_job_finish is not None:
+                try:
+                    self.on_job_finish(job_id)
+                except Exception:
+                    pass
 
     async def _upscale(self, job: dict, data: bytes, strict: bool) -> bytes:
         """Enlarge image bytes via local upscale_service (SeedVR2) or ComfyUI so the long edge reaches job.extra.upscale_to."""

@@ -5,9 +5,12 @@ import {
   type Connection, type Edge, type EdgeChange, type NodeChange,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { api, assetUrl, downloadUrl, type JobInfo, type LibraryItem, type ModelInfo, type UpscaleInfo, type UpscaleOption } from './api'
+import { api, assetUrl, downloadUrl, getTabClientId, type JobInfo, type LibraryItem, type ModelInfo, type UpscaleInfo, type UpscaleOption } from './api'
 import { CanvasContext } from './CanvasContext'
-import { canWriteSystemImageClipboard, clipNonceFromHtml, copyAssetImage, imageFromHtml, isClipHelpDismissed, markCopiedSystem, recallCopiedClip, rememberCopied, type CopiedImage } from './clipboard'
+import {
+  canWriteSystemImageClipboard, clipNonceFromHtml, copyAssetImage, copyPlainText, imageFromHtml, isClipHelpDismissed,
+  markCopiedSystem, markCopiedText, recallCopiedClip, rememberCopied, type CopiedEdge, type CopiedImage, type CopiedNode,
+} from './clipboard'
 import { AudioIcon, BananaIcon, BrandMark, CollectionIcon, CopyIcon, DownloadIcon, ImageIcon, LayersIcon, LockIcon, MarkIcon, SparkleIcon, TrashIcon, UnlockIcon, VideoIcon, WaveIcon, WhiteboardIcon } from './icons'
 import MarkupEditor from './MarkupEditor'
 import ComposeEditor from './ComposeEditor'
@@ -213,29 +216,6 @@ function BoardInner({ boardId, onBack, lockMode, holderIp, serverRev, dirtyCheck
     }
   }, [lockMode, backupLocalBoard])
 
-  // Auto-sync latest board content in guest/read-only mode whenever App's heartbeat reports a newer revision.
-  useEffect(() => {
-    if (!loaded || serverRev === null) return
-    const curRev = typeof boardRev.current === 'number' ? boardRev.current : -1
-    if (curRev < 0 || serverRev <= curRev) return
-    if (lockMode === 'readonly' || lockMode === 'available') {
-      let dead = false
-      api.getBoard(boardId).then(fresh => { if (!dead) applyServerBoard(fresh, false) }).catch(() => {})
-      return () => { dead = true }
-    }
-    if (lockMode === 'writer') {
-      // Ignore heartbeat rev bumps while our own save is in flight (server already incremented rev before PUT responds).
-      if (savingCountRef.current > 0) return
-      const dirty = !!lastSaved.current && JSON.stringify(serialize(nodesRef.current, edgesRef.current)) !== lastSaved.current
-      if (dirty) onLockLost()
-      else {
-        let dead = false
-        api.getBoard(boardId).then(fresh => { if (!dead) applyServerBoard(fresh, false) }).catch(() => {})
-        return () => { dead = true }
-      }
-    }
-  }, [loaded, serverRev, lockMode, boardId, applyServerBoard, onLockLost])
-
   // ---- autosave (debounced; skips when nothing meaningful changed; only the user lock holder writes)
   const saveNow = useCallback((keepalive = false) => {
     savingCountRef.current += 1
@@ -247,11 +227,33 @@ function BoardInner({ boardId, onBack, lockMode, holderIp, serverRev, dirtyCheck
       setSaveState('saving')
       try {
         const res = await api.saveBoard(boardId, payload, boardRev.current ?? undefined, keepalive)
-        if (typeof res.rev === 'number') boardRev.current = res.rev
+        if (typeof res.rev === 'number') {
+          boardRev.current = res.rev
+          try {
+            const ch = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('fc_board_sync') : null
+            if (ch) { ch.postMessage({ boardId, rev: res.rev, tabId: getTabClientId() }); ch.close() }
+          } catch { /* ignore */ }
+        }
         lastSaved.current = text
         setSaveState('saved')
+        if (res.merged && !keepalive) {
+          try {
+            const fresh = await api.getBoard(boardId)
+            applyServerBoard(fresh, false)
+          } catch { /* next heartbeat will sync */ }
+        }
       } catch (e) {
         if ((e as { status?: number }).status === 409) {
+          // Same-IP multi-tab editing shares lock ownership: pull latest revision instead of locking out this tab.
+          try {
+            const lock = await api.userLock('heartbeat', boardId)
+            if (lock.owner) {
+              const fresh = await api.getBoard(boardId)
+              applyServerBoard(fresh, false)
+              setSaveState('saved')
+              return
+            }
+          } catch { /* fall through to conflict handling */ }
           backupLocalBoard()
           boardRev.current = 'conflict'
           setSaveState('conflict')
@@ -262,7 +264,51 @@ function BoardInner({ boardId, onBack, lockMode, holderIp, serverRev, dirtyCheck
       savingCountRef.current = Math.max(0, savingCountRef.current - 1)
     })
     return saveChain.current
-  }, [boardId, backupLocalBoard, onLockLost])
+  }, [boardId, backupLocalBoard, applyServerBoard, onLockLost])
+
+  // Instant cross-tab sync within the same browser: when another tab saves this board, pull latest immediately.
+  useEffect(() => {
+    if (!loaded || typeof BroadcastChannel === 'undefined') return
+    const ch = new BroadcastChannel('fc_board_sync')
+    const selfId = getTabClientId()
+    let dead = false
+    ch.onmessage = (ev) => {
+      const msg = ev.data as { boardId?: string; rev?: number; tabId?: string } | null
+      if (!msg || msg.boardId !== boardId || msg.tabId === selfId) return
+      if (dragging.current || savingCountRef.current > 0) return
+      const curRev = typeof boardRev.current === 'number' ? boardRev.current : -1
+      if (curRev < 0 || (typeof msg.rev === 'number' && msg.rev <= curRev)) return
+      api.getBoard(boardId).then(fresh => {
+        if (!dead && !dragging.current) applyServerBoard(fresh, false)
+      }).catch(() => {})
+    }
+    return () => { dead = true; ch.close() }
+  }, [loaded, boardId, applyServerBoard])
+
+  // Auto-sync latest board content whenever App's heartbeat reports a newer revision.
+  useEffect(() => {
+    if (!loaded || serverRev === null) return
+    const curRev = typeof boardRev.current === 'number' ? boardRev.current : -1
+    if (curRev < 0 || serverRev <= curRev) return
+    if (lockMode === 'readonly' || lockMode === 'available') {
+      let dead = false
+      api.getBoard(boardId).then(fresh => { if (!dead) applyServerBoard(fresh, false) }).catch(() => {})
+      return () => { dead = true }
+    }
+    if (lockMode === 'writer') {
+      // Ignore heartbeat rev bumps while dragging or while our own save is in flight.
+      if (dragging.current || savingCountRef.current > 0) return
+      const dirty = !!lastSaved.current && JSON.stringify(serialize(nodesRef.current, edgesRef.current)) !== lastSaved.current
+      if (dirty) {
+        // Still the lock owner: let saveNow() attempt a server-side merge with Agent edits (or pull latest if same-IP tab edited).
+        void saveNow()
+      } else {
+        let dead = false
+        api.getBoard(boardId).then(fresh => { if (!dead && !dragging.current) applyServerBoard(fresh, false) }).catch(() => {})
+        return () => { dead = true }
+      }
+    }
+  }, [loaded, serverRev, lockMode, boardId, applyServerBoard, saveNow])
   useEffect(() => {
     if (!loaded || readOnly) return
     const t = setTimeout(() => { if (!dragging.current) void saveNow() }, 800)
@@ -887,25 +933,188 @@ function BoardInner({ boardId, onBack, lockMode, holderIp, serverRev, dirtyCheck
     void addToRefset(id, files)
   }, [addRefset, addToRefset])
 
-  const pasteCopiedImages = useCallback((copied: CopiedImage[], sets: CanvasNode[]) => {
-    if (sets.length === 1) {
-      editSlots(sets[0].id, ss => [...ss, ...copied.map(c => ({ id: uid('s'), assetId: c.id, w: c.w, h: c.h }))])
-    } else {
-      const base = rf.screenToFlowPosition({ x: window.innerWidth / 2 - 140, y: window.innerHeight / 2 - 100 })
-      const added: ImageNodeType[] = []
-      copied.forEach((c, i) => {
-        const spot = findFree([...nodesRef.current, ...added], base.x + i * 30, base.y, IMAGE_WIDTH, imgHeight(c.w, c.h) + 40)
-        added.push(newImageNode(c.id, c.w, c.h, spot.x, spot.y))
-      })
-      setNodes(ns => [...ns.map(n => (n.selected ? { ...n, selected: false } : n)), ...added.map(n => ({ ...n, selected: true }))] as CanvasNode[])
+  const sanitizeNodeForCopy = useCallback((o: CanvasNode): CopiedNode | null => {
+    const b = nodeBox(o)
+    const base = { id: o.id, type: o.type, position: { x: o.position.x, y: o.position.y }, width: o.width ?? b.w, height: o.height ?? b.h }
+    if (o.type === 'agen') {
+      const { text, voiceDesc, model, seed, streamPreview, count, modelOptions } = o.data
+      return {
+        ...base,
+        data: { text, voiceDesc, model, seed, streamPreview, count, modelOptions: modelOptions ? structuredClone(modelOptions) : undefined, jobs: [], handled: [] },
+      }
     }
+    if (o.type === 'vgen') {
+      const { prompt, model, ratio, resolution, duration, sound, mode, count, refIds, onlyRefs } = o.data
+      return {
+        ...base,
+        data: { prompt, model, ratio, resolution, duration, sound, mode, count, jobs: [], handled: [], refIds: refIds ? [...refIds] : undefined, onlyRefs },
+      }
+    }
+    if (o.type === 'gen') {
+      const { prompt, model, ratio, size, quality, count, refIds, onlyRefs } = o.data
+      return {
+        ...base,
+        data: { prompt, model, ratio, size, quality, count, jobs: [], handled: [], refIds: refIds ? [...refIds] : undefined, onlyRefs },
+      }
+    }
+    if (o.type === 'image') {
+      if (o.data.pending || !o.data.assetId) return null
+      const d = o.data
+      return {
+        ...base,
+        data: {
+          assetId: d.assetId, w: d.w, h: d.h, prompt: d.prompt, label: d.label, whiteboard: d.whiteboard,
+          resultBackgroundEnabled: d.resultBackgroundEnabled, resultBackgroundColor: d.resultBackgroundColor,
+          resultFiles: d.resultFiles ? structuredClone(d.resultFiles) : undefined,
+          hiddenResultLayers: d.hiddenResultLayers ? [...d.hiddenResultLayers] : undefined,
+          markup: d.markup ? structuredClone(d.markup) : undefined,
+          compose: d.compose ? structuredClone(d.compose) : undefined,
+          genSpec: d.genSpec ? structuredClone(d.genSpec) : undefined,
+        },
+      }
+    }
+    if (o.type === 'video') {
+      if (o.data.pending || !o.data.assetId) return null
+      const d = o.data
+      return {
+        ...base,
+        data: { assetId: d.assetId, w: d.w, h: d.h, label: d.label, prompt: d.prompt, genSpec: d.genSpec ? structuredClone(d.genSpec) : undefined },
+      }
+    }
+    if (o.type === 'audio') {
+      if (o.data.pending || !o.data.assetId) return null
+      const d = o.data
+      return {
+        ...base,
+        data: {
+          assetId: d.assetId, fileName: d.fileName, duration: d.duration, sampleRate: d.sampleRate, channels: d.channels,
+          seed: d.seed, text: d.text, voiceDesc: d.voiceDesc, label: d.label,
+          genSpec: d.genSpec ? structuredClone(d.genSpec) : undefined,
+          audioEdit: d.audioEdit ? structuredClone(d.audioEdit) : undefined,
+        },
+      }
+    }
+    if (o.type === 'refset') {
+      const d = o.data
+      return {
+        ...base,
+        data: {
+          collapsed: d.collapsed,
+          slots: (d.slots || []).map(s => ({ ...s })),
+        },
+      }
+    }
+    return null
+  }, [])
+
+  const pasteCopiedImages = useCallback((copied: CopiedImage[], sets: CanvasNode[], copiedNodes?: CopiedNode[], copiedEdges?: CopiedEdge[]) => {
+    if (sets.length === 1 && copied.length) {
+      editSlots(sets[0].id, ss => [...ss, ...copied.map(c => ({ id: uid('s'), assetId: c.id, w: c.w, h: c.h }))])
+      showToast(`已粘贴 ${copied.length} 张图片`)
+      return
+    }
+    if (copiedNodes?.length) {
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+      for (const n of copiedNodes) {
+        const w = n.width ?? IMAGE_WIDTH
+        const h = n.height ?? 160
+        minX = Math.min(minX, n.position.x)
+        minY = Math.min(minY, n.position.y)
+        maxX = Math.max(maxX, n.position.x + w)
+        maxY = Math.max(maxY, n.position.y + h)
+      }
+      const center = rf.screenToFlowPosition({ x: window.innerWidth / 2, y: window.innerHeight / 2 })
+      let dx = center.x - (minX + maxX) / 2
+      let dy = center.y - (minY + maxY) / 2
+      // If pasting onto the same board and a node already sits right at the target position, nudge slightly
+      const overlaps = copiedNodes.some(n => {
+        const tx = n.position.x + dx
+        const ty = n.position.y + dy
+        return nodesRef.current.some(e => Math.abs(e.position.x - tx) < 12 && Math.abs(e.position.y - ty) < 12)
+      })
+      if (overlaps) { dx += 40; dy += 40 }
+
+      const nodeIdMap: Record<string, string> = {}
+      const slotIdMap: Record<string, string> = {}
+      const idPrefix: Record<string, string> = { gen: 'g', vgen: 'v', agen: 'a', image: 'i', video: 'vid', audio: 'aud_', refset: 'r' }
+      for (const n of copiedNodes) {
+        nodeIdMap[n.id] = uid(idPrefix[n.type] || 'n')
+        if (n.type === 'refset' && Array.isArray(n.data.slots)) {
+          for (const s of n.data.slots as { id?: string }[]) {
+            if (s?.id) slotIdMap[s.id] = uid('s')
+          }
+        }
+      }
+      const remapRefIds = (raw: unknown): string[] | undefined => {
+        if (!Array.isArray(raw)) return undefined
+        return raw.map(item => {
+          if (typeof item !== 'string') return ''
+          if (item.startsWith('n:')) {
+            const mapped = nodeIdMap[item.slice(2)]
+            return mapped ? `n:${mapped}` : item
+          }
+          if (item.startsWith('s:')) {
+            const mapped = slotIdMap[item.slice(2)]
+            return mapped ? `s:${mapped}` : item
+          }
+          return item
+        }).filter(Boolean)
+      }
+      const made: CanvasNode[] = copiedNodes.map(n => {
+        const data = structuredClone(n.data)
+        if (n.type === 'gen' || n.type === 'vgen') {
+          data.jobs = []
+          data.handled = []
+          const remapped = remapRefIds(data.refIds)
+          if (remapped) data.refIds = remapped
+        } else if (n.type === 'agen') {
+          data.jobs = []
+          data.handled = []
+        } else if (n.type === 'refset' && Array.isArray(data.slots)) {
+          data.slots = (data.slots as Record<string, unknown>[]).map(s => ({
+            ...s,
+            id: typeof s.id === 'string' && slotIdMap[s.id] ? slotIdMap[s.id] : uid('s'),
+          }))
+        }
+        return {
+          id: nodeIdMap[n.id],
+          type: n.type,
+          position: { x: Math.round(n.position.x + dx), y: Math.round(n.position.y + dy) },
+          ...(n.width ? { width: n.width } : {}),
+          ...(n.height ? { height: n.height } : {}),
+          selected: true,
+          data,
+        } as CanvasNode
+      })
+      const newEdges: Edge[] = (copiedEdges || [])
+        .filter(e => nodeIdMap[e.source] && nodeIdMap[e.target])
+        .map(e => ({
+          ...edgeBase,
+          id: uid('e'),
+          source: nodeIdMap[e.source],
+          target: nodeIdMap[e.target],
+          ...(e.className ? { className: e.className } : {}),
+        } as Edge))
+      setNodes(ns => [...ns.map(n => (n.selected ? { ...n, selected: false } : n)), ...made] as CanvasNode[])
+      if (newEdges.length) setEdges(es => [...es, ...newEdges])
+      showToast(`已粘贴 ${made.length} 个元素${newEdges.length ? `（含 ${newEdges.length} 条连线）` : ''}`)
+      return
+    }
+    const base = rf.screenToFlowPosition({ x: window.innerWidth / 2 - 140, y: window.innerHeight / 2 - 100 })
+    const added: ImageNodeType[] = []
+    copied.forEach((c, i) => {
+      const spot = findFree([...nodesRef.current, ...added], base.x + i * 30, base.y, IMAGE_WIDTH, imgHeight(c.w, c.h) + 40)
+      added.push(newImageNode(c.id, c.w, c.h, spot.x, spot.y))
+    })
+    setNodes(ns => [...ns.map(n => (n.selected ? { ...n, selected: false } : n)), ...added.map(n => ({ ...n, selected: true }))] as CanvasNode[])
     showToast(`已粘贴 ${copied.length} 张图片`)
-  }, [editSlots, rf, setNodes, showToast])
+  }, [editSlots, rf, setNodes, setEdges, showToast])
 
   const copyImages = useCallback((imgs: ImageNodeType[]) => {
     if (!imgs.length) return
     const sorted = [...imgs].sort((a, b) => a.position.y - b.position.y || a.position.x - b.position.x)
-    const nonce = rememberCopied(sorted.map(n => ({ id: n.data.assetId, w: n.data.w, h: n.data.h })))
+    const serializedNodes = sorted.map(n => sanitizeNodeForCopy(n)).filter((x): x is CopiedNode => !!x)
+    const nonce = rememberCopied(sorted.map(n => ({ id: n.data.assetId, w: n.data.w, h: n.data.h })), serializedNodes)
     if (!canWriteSystemImageClipboard()) {
       if (!isClipHelpDismissed()) {
         setClipHelpOpen(true)
@@ -921,7 +1130,29 @@ function BoardInner({ boardId, onBack, lockMode, holderIp, serverRev, dirtyCheck
         showToast(imgs.length > 1 ? `已复制 ${imgs.length} 张图片（粘贴回画板是全部，粘贴到其他软件只有第一张）` : '已复制图片')
       })
       .catch(() => showToast('复制失败，请检查浏览器剪贴板权限或重试', true))
-  }, [showToast])
+  }, [sanitizeNodeForCopy, showToast])
+
+  const copySelectedNodes = useCallback((selected: CanvasNode[]) => {
+    const serializedNodes = selected.map(n => sanitizeNodeForCopy(n)).filter((x): x is CopiedNode => !!x)
+    if (!serializedNodes.length) return
+    const idSet = new Set(serializedNodes.map(n => n.id))
+    const internalEdges: CopiedEdge[] = edgesRef.current
+      .filter(e => idSet.has(e.source) && idSet.has(e.target))
+      .map(e => ({ id: e.id, source: e.source, target: e.target, ...(e.className ? { className: e.className } : {}) }))
+    const allImages = serializedNodes.every(n => n.type === 'image')
+    if (allImages && !internalEdges.length) {
+      copyImages(selected.filter((n): n is ImageNodeType => n.type === 'image' && !n.data.pending && !!n.data.assetId))
+      return
+    }
+    const imgItems: CopiedImage[] = serializedNodes
+      .filter(n => n.type === 'image' && typeof n.data.assetId === 'string')
+      .map(n => ({ id: String(n.data.assetId), w: Number(n.data.w || 0), h: Number(n.data.h || 0) }))
+    const nonce = rememberCopied(imgItems, serializedNodes, internalEdges)
+    if (copyPlainText(`tf-nodes:${nonce}`)) {
+      markCopiedText(nonce)
+    }
+    showToast(`已复制 ${serializedNodes.length} 个元素${internalEdges.length ? `（含 ${internalEdges.length} 条连线）` : ''}，可在任意画布按 Ctrl+V 粘贴`)
+  }, [sanitizeNodeForCopy, copyImages, showToast])
 
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
@@ -935,36 +1166,41 @@ function BoardInner({ boardId, onBack, lockMode, holderIp, serverRev, dirtyCheck
       const clip = recallCopiedClip()
       const imgFiles = files.filter(f => f.type.startsWith('image/'))
       const hasAudio = files.some(f => f.type.startsWith('audio/') || /\.(wav|mp3|flac|ogg|m4a)$/i.test(f.name))
+      const text = cd?.getData('text/plain') ?? ''
+      if (clip && text === `tf-nodes:${clip.nonce}` && clip.nodes?.length) {
+        e.preventDefault()
+        pasteCopiedImages(clip.items, sets, clip.nodes, clip.edges)
+        return
+      }
       if (imgFiles.length || hasAudio) {
         e.preventDefault()
         if (!hasAudio && clip?.sysCopied && clip.pngSize && imgFiles.length === 1 && imgFiles[0].type === 'image/png' && imgFiles[0].size === clip.pngSize) {
-          pasteCopiedImages(clip.items, sets)
+          pasteCopiedImages(clip.items, sets, clip.nodes, clip.edges)
         } else {
           put(files)
         }
         return
       }
       const html = cd?.getData('text/html') ?? ''
-      const text = cd?.getData('text/plain') ?? ''
       if (html.includes('<img')) {
         e.preventDefault()
         const htmlNonce = clipNonceFromHtml(html)
         if (htmlNonce && clip && clip.nonce === htmlNonce) {
-          pasteCopiedImages(clip.items, sets)
+          pasteCopiedImages(clip.items, sets, clip.nodes, clip.edges)
           return
         }
         void imageFromHtml(html).then(f => {
           if (!f) return
-          if (clip?.sysCopied && clip.pngSize && f.size === clip.pngSize) pasteCopiedImages(clip.items, sets)
+          if (clip?.sysCopied && clip.pngSize && f.size === clip.pngSize) pasteCopiedImages(clip.items, sets, clip.nodes, clip.edges)
           else put([f])
         }).catch(() => showToast('无法读取粘贴的图片', true))
         return
       }
-      const copied = clip && (!text.trim() || !clip.sysCopied) ? clip.items : []
-      if (!copied.length) return
-      // pictures copied inside the app: paste them without uploading anything
+      const canUseClip = !!clip && (!!clip.nodes?.length || !text.trim() || !clip.sysCopied)
+      if (!canUseClip || (!clip.items.length && !clip.nodes?.length)) return
+      // items copied inside the app: paste them without uploading anything
       e.preventDefault()
-      pasteCopiedImages(copied, sets)
+      pasteCopiedImages(clip.items, sets, clip.nodes, clip.edges)
     }
     window.addEventListener('paste', onPaste)
     return () => window.removeEventListener('paste', onPaste)
@@ -1005,14 +1241,14 @@ function BoardInner({ boardId, onBack, lockMode, holderIp, serverRev, dirtyCheck
       const t = e.target as HTMLElement | null
       if (t && (['TEXTAREA', 'INPUT', 'SELECT'].includes(t.tagName) || t.isContentEditable)) return
       if (getSelection()?.toString()) return // the user is copying selected text
-      const imgs = nodesRef.current.filter((n): n is ImageNodeType => n.type === 'image' && !!n.selected && !n.data.pending && !!n.data.assetId)
-      if (!imgs.length) return
+      const selected = nodesRef.current.filter(n => !!n.selected)
+      if (!selected.length) return
       e.preventDefault()
-      copyImages(imgs)
+      copySelectedNodes(selected)
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [copyImages])
+  }, [copySelectedNodes])
 
   const fitAll = useCallback(() => { void rf.fitView({ duration: 250, padding: 0.2, maxZoom: 1 }) }, [rf])
   const focusNode = useCallback((id: string) => {

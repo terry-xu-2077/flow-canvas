@@ -104,21 +104,44 @@ export async function copyAssetImage(assetId: string, nonce?: string): Promise<B
   return blob
 }
 
-/** Pictures copied inside the app are also remembered here, so Ctrl+V works on any board even when the browser
- *  refuses to put an image on the system clipboard (plain http pages on the LAN). */
+/** Pictures and canvas nodes copied inside the app are also remembered here, so Ctrl+V works on any board
+ *  even when the browser refuses to put data on the system clipboard (plain http pages on the LAN). */
 const KEY = 'fc_clip'
 export interface CopiedImage { id: string; w: number; h: number }
+export interface CopiedNode {
+  id: string
+  type: string
+  position: { x: number; y: number }
+  width?: number
+  height?: number
+  data: Record<string, unknown>
+}
+export interface CopiedEdge {
+  id: string
+  source: string
+  target: string
+  className?: string
+}
 export interface CopiedClip {
   items: CopiedImage[]
+  nodes?: CopiedNode[]
+  edges?: CopiedEdge[]
   nonce: string
   ts: number
   sysCopied?: boolean
+  sysText?: boolean
   pngSize?: number
 }
 
-export function rememberCopied(items: CopiedImage[]): string {
+export function rememberCopied(items: CopiedImage[], nodes?: CopiedNode[], edges?: CopiedEdge[]): string {
   const nonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
-  const clip: CopiedClip = { items, nonce, ts: Date.now() }
+  const clip: CopiedClip = {
+    items,
+    ...(nodes?.length ? { nodes } : {}),
+    ...(edges?.length ? { edges } : {}),
+    nonce,
+    ts: Date.now(),
+  }
   localStorage.setItem(KEY, JSON.stringify(clip))
   return nonce
 }
@@ -126,7 +149,13 @@ export function rememberCopied(items: CopiedImage[]): string {
 export function markCopiedSystem(nonce: string, pngSize: number): void {
   const clip = recallCopiedClip()
   if (!clip || clip.nonce !== nonce) return
-  localStorage.setItem(KEY, JSON.stringify({ ...clip, sysCopied: true, pngSize }))
+  localStorage.setItem(KEY, JSON.stringify({ ...clip, sysCopied: true, sysText: false, pngSize }))
+}
+
+export function markCopiedText(nonce: string): void {
+  const clip = recallCopiedClip()
+  if (!clip || clip.nonce !== nonce) return
+  localStorage.setItem(KEY, JSON.stringify({ ...clip, sysCopied: false, sysText: true, pngSize: undefined }))
 }
 
 export function recallCopiedClip(): CopiedClip | null {
@@ -136,9 +165,27 @@ export function recallCopiedClip(): CopiedClip | null {
       const items = v.filter((x): x is CopiedImage => !!x && typeof x.id === 'string')
       return items.length ? { items, nonce: '', ts: 0 } : null
     }
-    if (v && typeof v === 'object' && Array.isArray(v.items)) {
-      const items = v.items.filter((x: unknown): x is CopiedImage => !!x && typeof (x as CopiedImage).id === 'string')
-      return items.length ? { items, nonce: String(v.nonce || ''), ts: Number(v.ts || 0), sysCopied: !!v.sysCopied, pngSize: Number(v.pngSize || 0) || undefined } : null
+    if (v && typeof v === 'object') {
+      const items = Array.isArray(v.items)
+        ? v.items.filter((x: unknown): x is CopiedImage => !!x && typeof (x as CopiedImage).id === 'string')
+        : []
+      const nodes = Array.isArray(v.nodes)
+        ? v.nodes.filter((x: unknown): x is CopiedNode => !!x && typeof (x as CopiedNode).id === 'string' && typeof (x as CopiedNode).type === 'string')
+        : undefined
+      const edges = Array.isArray(v.edges)
+        ? v.edges.filter((x: unknown): x is CopiedEdge => !!x && typeof (x as CopiedEdge).source === 'string' && typeof (x as CopiedEdge).target === 'string')
+        : undefined
+      if (!items.length && !nodes?.length) return null
+      return {
+        items,
+        ...(nodes?.length ? { nodes } : {}),
+        ...(edges?.length ? { edges } : {}),
+        nonce: String(v.nonce || ''),
+        ts: Number(v.ts || 0),
+        sysCopied: !!v.sysCopied,
+        sysText: !!v.sysText,
+        pngSize: Number(v.pngSize || 0) || undefined,
+      }
     }
     return null
   } catch { return null }

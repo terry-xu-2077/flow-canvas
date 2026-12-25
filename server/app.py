@@ -19,6 +19,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import boards_io, cleanup
+from .agent_api import AgentService, register_agent_api
+from .agent_canvas import AGENT_CHANGE_LOG, apply_job_to_board
 from .assets import AUDIO_MIME, AssetError, asset_path, save_audio_bytes, save_image_bytes, thumbnail_path
 from .audio_client import AudioServiceClient
 from .comfy import ComfyError
@@ -109,56 +111,88 @@ class LockBody(BaseModel):
     board_id: Optional[str] = Field(default=None, max_length=64)
 
 
+def _normalize_ip(ip: str) -> str:
+    s = (ip or "").strip()
+    if s.startswith("::ffff:"):
+        s = s[7:]
+    if s in ("::1", "localhost"):
+        return "127.0.0.1"
+    return s
+
+
 class UserLocks:
-    """In-memory per-user write lock: first tab to enter a user owns write access to all their boards
-    with no idle timeout; later tabs enter guest read-only mode until the owner explicitly leaves
-    (release) or a guest explicitly takes over."""
+    """In-memory per-user write lock keyed by client IP: tabs from the same IP share ownership
+    (and auto-sync board edits); tabs from another IP enter guest read-only mode until all tabs of
+    the owning IP leave (release) or a guest explicitly takes over."""
     def __init__(self):
         self._lock = threading.Lock()
         self._entries: dict[str, dict[str, Any]] = {}
+
+    @staticmethod
+    def _is_owner(cur: dict[str, Any], client_id: str, ip: str) -> bool:
+        if ip and cur["ip"]:
+            return cur["ip"] == ip
+        return bool(client_id) and client_id in cur["clients"]
 
     def online_map(self) -> dict[str, str]:
         with self._lock:
             return {u: e["ip"] for u, e in self._entries.items()}
 
     def acquire(self, user: str, client_id: str, ip: str, force: bool = False) -> dict[str, Any]:
+        ip = _normalize_ip(ip)
         with self._lock:
             cur = self._entries.get(user)
-            if cur is None or cur["client_id"] == client_id or force:
-                self._entries[user] = {"client_id": client_id, "ip": ip}
+            if cur is None or force or (cur["ip"] != ip and force):
+                clients = {client_id} if client_id else set()
+                self._entries[user] = {"ip": ip, "clients": clients}
                 return {"owner": True, "locked": False, "holder_ip": ip}
+            if self._is_owner(cur, client_id, ip):
+                if client_id:
+                    cur["clients"].add(client_id)
+                return {"owner": True, "locked": False, "holder_ip": cur["ip"]}
             return {"owner": False, "locked": True, "holder_ip": cur["ip"]}
 
     def heartbeat(self, user: str, client_id: str, ip: str) -> dict[str, Any]:
+        ip = _normalize_ip(ip)
         with self._lock:
             cur = self._entries.get(user)
             if cur is None:
                 return {"owner": False, "locked": False, "holder_ip": ""}
-            if cur["client_id"] == client_id:
-                cur["ip"] = ip
-                return {"owner": True, "locked": False, "holder_ip": ip}
+            if self._is_owner(cur, client_id, ip):
+                if client_id:
+                    cur["clients"].add(client_id)
+                return {"owner": True, "locked": False, "holder_ip": cur["ip"]}
             return {"owner": False, "locked": True, "holder_ip": cur["ip"]}
 
-    def release(self, user: str, client_id: str) -> dict[str, Any]:
+    def release(self, user: str, client_id: str, ip: str = "") -> dict[str, Any]:
+        ip = _normalize_ip(ip)
         with self._lock:
             cur = self._entries.get(user)
-            if cur and cur["client_id"] == client_id:
-                del self._entries[user]
+            if cur is None:
                 return {"owner": False, "locked": False, "holder_ip": ""}
-            if cur:
-                return {"owner": False, "locked": True, "holder_ip": cur["ip"]}
-            return {"owner": False, "locked": False, "holder_ip": ""}
+            if self._is_owner(cur, client_id, ip):
+                if client_id:
+                    cur["clients"].discard(client_id)
+                if not cur["clients"]:
+                    del self._entries[user]
+                    return {"owner": False, "locked": False, "holder_ip": ""}
+                return {"owner": True, "locked": False, "holder_ip": cur["ip"]}
+            return {"owner": False, "locked": True, "holder_ip": cur["ip"]}
 
-    def is_locked_by_other(self, user: str, client_id: str) -> bool:
+    def is_locked_by_other(self, user: str, client_id: str, ip: str = "") -> bool:
+        ip = _normalize_ip(ip)
         with self._lock:
             cur = self._entries.get(user)
-            return cur is not None and cur["client_id"] != client_id
+            return cur is not None and not self._is_owner(cur, client_id, ip)
 
     def touch(self, user: str, client_id: str, ip: str) -> None:
+        ip = _normalize_ip(ip)
         with self._lock:
             cur = self._entries.get(user)
-            if cur is None or cur["client_id"] == client_id:
-                self._entries[user] = {"client_id": client_id, "ip": ip}
+            if cur is None:
+                self._entries[user] = {"ip": ip, "clients": {client_id} if client_id else set()}
+            elif self._is_owner(cur, client_id, ip) and client_id:
+                cur["clients"].add(client_id)
 
 
 def create_app(
@@ -177,7 +211,14 @@ def create_app(
         auto_start=settings.upscale_auto_start,
         timeout=settings.upscale_timeout,
     )
-    runner = JobRunner(settings, store, gateway, audio=audio, upscale=upscale_svc)
+    runner = JobRunner(
+        settings,
+        store,
+        gateway,
+        audio=audio,
+        upscale=upscale_svc,
+        on_job_finish=lambda jid: apply_job_to_board(store, jid),
+    )
     user_locks = UserLocks()
 
     @asynccontextmanager
@@ -200,20 +241,25 @@ def create_app(
 
     def require_write(user: str, request: Request, client_id: Optional[str] = None) -> Optional[str]:
         cid = client_id or request.headers.get("x-client-id")
-        if cid and user_locks.is_locked_by_other(user, cid):
+        ip = _normalize_ip(request.client.host if request.client else "")
+        if cid and user_locks.is_locked_by_other(user, cid, ip):
             raise HTTPException(409, "当前为访客只读模式，该用户正在另一处编辑中")
         return cid
+
+    def resolve_user_value(raw_value: Optional[str]) -> Optional[str]:
+        value = (raw_value or "").strip()
+        if ID_RE.match(value) and store.get_user(value):
+            return value
+        found = store.get_user_by_name(value) if value else None
+        return found["id"] if found else None
 
     def decode_user(x_user: Optional[str] = Header(default=None)) -> str:
         """The X-User header carries the user's uuid; a plain name still works for clients from before ids existed."""
         from urllib.parse import unquote
-        value = unquote((x_user or "").strip())
-        if ID_RE.match(value) and store.get_user(value):
-            return value
-        found = store.get_user_by_name(value) if value else None
-        if not found:
+        uid = resolve_user_value(unquote((x_user or "").strip()))
+        if not uid:
             raise HTTPException(401, "请先选择用户")
-        return found["id"]
+        return uid
 
     user_dep = Depends(decode_user)
 
@@ -337,18 +383,21 @@ def create_app(
 
     # ---- boards
     @app.get("/api/users")
-    async def list_users():
+    async def list_users(request: Request):
         # LAN tool: the login page offers the existing users (id, name, avatar) and whether someone is actively editing as them
         active = user_locks.online_map()
+        my_ip = _normalize_ip(request.client.host if request.client else "")
         users = store.list_users()
         for u in users:
+            holder_ip = active.get(u["id"], "")
             u["online"] = u["id"] in active
-            u["holder_ip"] = active.get(u["id"], "")
+            u["holder_ip"] = holder_ip
+            u["holder_is_self"] = bool(u["online"] and my_ip and holder_ip == my_ip)
         return {"users": users}
 
     @app.post("/api/user/lock")
     async def user_lock(body: LockBody, request: Request, user: str = user_dep):
-        ip = request.client.host if request.client else ""
+        ip = _normalize_ip(request.client.host if request.client else "")
         if body.action == "acquire":
             state = user_locks.acquire(user, body.client_id, ip, force=False)
         elif body.action == "takeover":
@@ -356,7 +405,7 @@ def create_app(
         elif body.action == "heartbeat":
             state = user_locks.heartbeat(user, body.client_id, ip)
         else:
-            state = user_locks.release(user, body.client_id)
+            state = user_locks.release(user, body.client_id, ip)
         if body.board_id:
             rev = store.get_board_rev(user, body.board_id)
             if rev is not None:
@@ -450,15 +499,30 @@ def create_app(
         is_new_copy = body.conflict_copy and body.base_rev == 0
         cid = None if is_new_copy else require_write(user, request, body.client_id)
         if body.data is not None:
+            merged = False
             try:
                 rev = store.save_board(user, board_id, body.data, body.name, body.base_rev)
             except BoardConflict:
-                raise HTTPException(409, "这块画板已在别处被修改，请刷新页面后再编辑（你这里的改动没有保存）")
+                # If the revision only advanced because of Agent/server edits (not another browser tab),
+                # merge the Agent deltas onto this writer's payload instead of failing with a false lock-lost 409.
+                rev = None
+                if body.base_rev is not None:
+                    cur_rev = store.get_board_rev(user, board_id)
+                    if cur_rev is not None:
+                        merged_data = AGENT_CHANGE_LOG.merge_onto(user, board_id, body.base_rev, cur_rev, body.data)
+                        if merged_data is not None:
+                            try:
+                                rev = store.save_board(user, board_id, merged_data, body.name, cur_rev)
+                                merged = rev is not None
+                            except BoardConflict:
+                                rev = None
+                if rev is None:
+                    raise HTTPException(409, "这块画板已在别处被修改，请刷新页面后再编辑（你这里的改动没有保存）")
             if rev is None:
                 raise HTTPException(404, "画板不存在")
             if cid:
                 user_locks.touch(user, cid, request.client.host if request.client else "")
-            return {"ok": True, "rev": rev}
+            return {"ok": True, "rev": rev, **({"merged": True} if merged else {})}
         if not store.rename_board(user, board_id, body.name or ""):
             raise HTTPException(404, "画板不存在")
         return {"ok": True}
@@ -946,6 +1010,25 @@ def create_app(
             "channels": int(res.get("channels") or 1),
             "engineLabel": res.get("engineLabel") or "",
         }
+
+    # ---- agent REST API + Streamable HTTP MCP (/api/agent/* and /mcp)
+    agent_service = AgentService(
+        settings=settings,
+        store=store,
+        runner=runner,
+        gateway=gateway,
+        audio=audio,
+        raw_models_fn=raw_models,
+        image_models_fn=image_models,
+        for_user_fn=for_user,
+        usable_providers_fn=usable_providers,
+    )
+    register_agent_api(
+        app,
+        service=agent_service,
+        user_dep=user_dep,
+        resolve_user_value=resolve_user_value,
+    )
 
     @app.exception_handler(HTTPException)
     async def http_error(_request: Request, exc: HTTPException):

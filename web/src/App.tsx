@@ -39,7 +39,8 @@ function Login({ onDone }: { onDone: () => void }) {
   const ok = NAME_RE.test(name.trim())
   useEffect(() => { api.users().then(setUsers).catch(() => setUsers([])) }, [])
   const enter = (u: UserInfo) => {
-    setGuestSession(u.online ? u.id : null)
+    const isOtherOnline = !!(u.online && !u.holder_is_self)
+    setGuestSession(isOtherOnline ? u.id : null)
     setUser(u.id)
     onDone()
   }
@@ -50,19 +51,22 @@ function Login({ onDone }: { onDone: () => void }) {
         <p className="tagline">局域网多人共用 Flow 无限画布</p>
       </div>
       <div className="user-pick">
-        {users?.map(u => (
-          <button
-            key={u.id}
-            className={`user-chip${u.online ? ' online' : ''}`}
-            title={u.online ? `该用户正在使用中${u.holder_ip ? `（${u.holder_ip === '127.0.0.1' ? '本机' : u.holder_ip}）` : ''}，点击将以访客只读模式查看其所有画布` : undefined}
-            onClick={() => enter(u)}
-          >
-            <Avatar name={u.name} avatar={u.avatar} size={22} />
-            {u.name}
-            {u.online && <span className="user-guest-tag"><LockIcon size={11} /> 访客查看</span>}
-            <em>{u.boards}</em>
-          </button>
-        ))}
+        {users?.map(u => {
+          const lockedByOther = !!(u.online && !u.holder_is_self)
+          return (
+            <button
+              key={u.id}
+              className={`user-chip${lockedByOther ? ' online' : ''}`}
+              title={lockedByOther ? `该用户正在使用中${u.holder_ip ? `（${u.holder_ip === '127.0.0.1' ? '本机' : u.holder_ip}）` : ''}，点击将以访客只读模式查看其所有画布` : undefined}
+              onClick={() => enter(u)}
+            >
+              <Avatar name={u.name} avatar={u.avatar} size={22} />
+              {u.name}
+              {lockedByOther && <span className="user-guest-tag"><LockIcon size={11} /> 访客查看</span>}
+              <em>{u.boards}</em>
+            </button>
+          )
+        })}
         <button className="user-chip add" onClick={() => { setName(''); setChoice({ kind: 'none' }); setError(''); setCreating(true) }}>＋ 创建用户</button>
       </div>
       {creating && (
@@ -254,8 +258,22 @@ export default function App() {
         }
       } catch { /* transient error; retry next tick */ }
     }
-    const timer = setInterval(() => { void tick() }, 15000)
-    const onVis = () => { if (document.visibilityState === 'visible') void tick() }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const schedule = () => {
+      if (dead) return
+      const delay = boardIdRef.current && !document.hidden ? 3000 : 15000
+      timer = setTimeout(async () => {
+        await tick()
+        schedule()
+      }, delay)
+    }
+    schedule()
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        if (timer) clearTimeout(timer)
+        void tick().finally(schedule)
+      }
+    }
     const onHide = () => {
       if (lockModeRef.current === 'writer') void api.userLock('release', undefined, true).catch(() => {})
     }
@@ -263,7 +281,7 @@ export default function App() {
     window.addEventListener('pagehide', onHide)
     return () => {
       dead = true
-      clearInterval(timer)
+      if (timer) clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVis)
       window.removeEventListener('pagehide', onHide)
     }

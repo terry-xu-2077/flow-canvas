@@ -127,7 +127,7 @@ export interface JobInfo {
   label?: string   // "厂商 · 模型名" of the source that made it
 }
 export interface ResultFile { id: string; mime: string; label: string; w?: number; h?: number }
-export interface UserInfo { id: string; name: string; avatar: string; boards?: number; online?: boolean; holder_ip?: string }
+export interface UserInfo { id: string; name: string; avatar: string; boards?: number; online?: boolean; holder_ip?: string; holder_is_self?: boolean }
 export interface AssetInfo { id: string; w: number; h: number; mime: string }
 
 const USER_KEY = 'fc_user'
@@ -201,7 +201,7 @@ export const api = {
       data, base_rev: baseRev, client_id: getTabClientId(),
       ...(conflictCopy ? { conflict_copy: true } : {}),
     })
-    return call<{ ok: boolean; rev?: number }>(`/api/boards/${id}`, {
+    return call<{ ok: boolean; rev?: number; merged?: boolean }>(`/api/boards/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body,
